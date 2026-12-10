@@ -237,6 +237,8 @@ const PALM_KINDS: { kind: PalmKind; label: string }[] = [
   { kind: 'cello', label: 'Cello' },
 ];
 /** Palm rotation per instrument, in degrees. */
+/** Palm sliders go well past what a hand can do, on purpose: they are for testing limits. */
+const PALM_LIMIT = 60;
 const palmDeg: Record<PalmKind, Record<PalmAxis, number>> = {
   violin: { wrap: 0, tilt: 0, roll: 0 },
   cello: { wrap: 0, tilt: 0, roll: 0 },
@@ -265,7 +267,7 @@ function loadSavedSettings() {
   for (const { kind } of PALM_KINDS) {
     for (const a of PALM_AXES) {
       const v = s.palm?.[kind]?.[a.key];
-      if (typeof v === 'number' && Number.isFinite(v)) palmDeg[kind][a.key] = Math.min(30, Math.max(-30, Math.round(v)));
+      if (typeof v === 'number' && Number.isFinite(v)) palmDeg[kind][a.key] = Math.min(PALM_LIMIT, Math.max(-PALM_LIMIT, Math.round(v)));
     }
   }
 }
@@ -329,7 +331,7 @@ function buildPalmSliders() {
       el.className = 'slider';
       el.title = `${label}: ${a.hint.toLowerCase()}`;
       const v0 = palmDeg[kind][a.key];
-      el.innerHTML = `<span>${a.label}</span><output>${v0}°</output><input type="range" min="-30" max="30" step="1" value="${v0}">`;
+      el.innerHTML = `<span>${a.label}</span><output>${v0}°</output><input type="range" min="${-PALM_LIMIT}" max="${PALM_LIMIT}" step="1" value="${v0}">`;
       const input = el.querySelector('input')!;
       const out = el.querySelector('output')!;
       input.oninput = () => {
