@@ -229,55 +229,83 @@ const PALM_AXES = [
   { key: 'tilt', label: 'Tilt', hint: 'Lean the palm toward the scroll or toward the body' },
   { key: 'roll', label: 'Roll', hint: 'Roll the palm about the knuckle line' },
 ] as const;
-const palmDeg = { wrap: 0, tilt: 0, roll: 0 };
+type PalmKind = 'violin' | 'cello';
+type PalmAxis = (typeof PALM_AXES)[number]['key'];
+const PALM_KINDS: { kind: PalmKind; label: string }[] = [
+  { kind: 'violin', label: 'Violin' },
+  { kind: 'cello', label: 'Cello' },
+];
+/** Palm rotation per instrument, in degrees. */
+const palmDeg: Record<PalmKind, Record<PalmAxis, number>> = {
+  violin: { wrap: 0, tilt: 0, roll: 0 },
+  cello: { wrap: 0, tilt: 0, roll: 0 },
+};
 
 function applyPalm() {
   performers.forEach(({ performer }) => {
-    for (const a of PALM_AXES) performer.palmOffset[a.key] = (palmDeg[a.key] * Math.PI) / 180;
+    const deg = palmDeg[performer.spec.kind];
+    for (const a of PALM_AXES) performer.palmOffset[a.key] = (deg[a.key] * Math.PI) / 180;
   });
 }
 
 function buildPalmSliders() {
   const host = $('palm-sliders');
-  const inputs: { input: HTMLInputElement; out: HTMLOutputElement; key: keyof typeof palmDeg }[] = [];
-  PALM_AXES.forEach((a) => {
-    const el = document.createElement('label');
-    el.className = 'slider';
-    el.title = a.hint;
-    el.innerHTML = `<span>${a.label}</span><output>0°</output><input type="range" min="-30" max="30" step="1" value="0">`;
-    const input = el.querySelector('input')!;
-    const out = el.querySelector('output')!;
-    input.oninput = () => {
-      palmDeg[a.key] = Number(input.value);
-      out.textContent = `${palmDeg[a.key]}°`;
+  PALM_KINDS.forEach(({ kind, label }) => {
+    const group = document.createElement('div');
+    group.className = 'palm-group';
+    group.innerHTML = `<div class="palm-head"><span>${label}</span><button class="link">reset</button></div>`;
+    const inputs: { input: HTMLInputElement; out: HTMLOutputElement; key: PalmAxis }[] = [];
+    PALM_AXES.forEach((a) => {
+      const el = document.createElement('label');
+      el.className = 'slider';
+      el.title = `${label}: ${a.hint.toLowerCase()}`;
+      el.innerHTML = `<span>${a.label}</span><output>0°</output><input type="range" min="-30" max="30" step="1" value="0">`;
+      const input = el.querySelector('input')!;
+      const out = el.querySelector('output')!;
+      input.oninput = () => {
+        palmDeg[kind][a.key] = Number(input.value);
+        out.textContent = `${palmDeg[kind][a.key]}°`;
+        applyPalm();
+      };
+      inputs.push({ input, out, key: a.key });
+      group.appendChild(el);
+    });
+    const miss = document.createElement('div');
+    miss.className = 'miss';
+    miss.id = `palm-miss-${kind}`;
+    group.appendChild(miss);
+    group.querySelector('button')!.onclick = () => {
+      inputs.forEach(({ input, out, key }) => {
+        palmDeg[kind][key] = 0;
+        input.value = '0';
+        out.textContent = '0°';
+      });
       applyPalm();
     };
-    inputs.push({ input, out, key: a.key });
-    host.appendChild(el);
+    host.appendChild(group);
   });
-  $('palm-reset').onclick = () => {
-    inputs.forEach(({ input, out, key }) => {
-      palmDeg[key] = 0;
-      input.value = '0';
-      out.textContent = '0°';
-    });
-    applyPalm();
-  };
 }
 
-/** Worst pressed-fingertip miss over the last half second, per player. */
+/** Worst pressed-fingertip miss over the last half second, per instrument. */
 const missHold = new Map<Performer, { v: number; t: number }>();
 function updatePalmMiss() {
   const now = performance.now();
-  const parts = performers.map(({ performer, part }) => {
-    const m = performer.debug.pressedMiss * 1000;
-    const h = missHold.get(performer);
-    const v = !h || m >= h.v || now - h.t > 500 ? { v: m, t: now } : h;
-    missHold.set(performer, v);
-    const cls = v.v < 2 ? 'ok' : v.v < 6 ? 'warn' : 'bad';
-    return `${part.spec.label} <b class="${cls}">${v.v.toFixed(1)} mm</b>`;
-  });
-  $('palm-miss').innerHTML = `Fingertip miss · ${parts.join(' · ')}`;
+  for (const { kind } of PALM_KINDS) {
+    const el = document.getElementById(`palm-miss-${kind}`);
+    if (!el) continue;
+    const players = performers.filter(({ performer }) => performer.spec.kind === kind);
+    el.hidden = players.length === 0;
+    let worst = 0;
+    for (const { performer } of players) {
+      const m = performer.debug.pressedMiss * 1000;
+      const h = missHold.get(performer);
+      const v = !h || m >= h.v || now - h.t > 500 ? { v: m, t: now } : h;
+      missHold.set(performer, v);
+      worst = Math.max(worst, v.v);
+    }
+    const cls = worst < 2 ? 'ok' : worst < 6 ? 'warn' : 'bad';
+    el.innerHTML = `Fingertip miss <b class="${cls}">${worst.toFixed(1)} mm</b>`;
+  }
 }
 
 function buildSliders() {

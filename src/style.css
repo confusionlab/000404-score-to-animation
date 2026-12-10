@@ -301,7 +301,7 @@ body.bare .panel,
 body.bare #bottom {
   display: none;
 }
-h2 .link {
+.link {
   font: inherit;
   float: right;
   color: var(--dim);
@@ -312,7 +312,7 @@ h2 .link {
   letter-spacing: 0.04em;
   text-transform: none;
 }
-h2 .link:hover {
+.link:hover {
   color: var(--text);
 }
 .miss {
@@ -332,4 +332,20 @@ h2 .link:hover {
 }
 .miss .bad {
   color: #ff9c8a;
+}
+.palm-group + .palm-group {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--line);
+}
+.palm-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+.palm-head .link {
+  font-size: 11px;
+  font-weight: 400;
 }
