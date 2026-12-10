@@ -223,7 +223,16 @@ export class Performer {
   /** Mass of the loose parts: 0 = rigid (pure plan), 1 = natural, higher = heavier. */
   inertia = 0.8;
   /** Diagnostics from the last solve. */
-  readonly debug = { reachRight: 0, reachLeft: 0, fingerError: [0, 0, 0, 0], fingerBend: [0, 0, 0, 0], fingerFlex: [0, 0, 0, 0], bowFingerError: 0 };
+  readonly debug = {
+    reachRight: 0, reachLeft: 0, fingerError: [0, 0, 0, 0], fingerBend: [0, 0, 0, 0], fingerFlex: [0, 0, 0, 0], bowFingerError: 0,
+    /** Worst distance (m) between a pressed fingertip and its note in the last solve. */
+    pressedMiss: 0,
+  };
+  /**
+   * Extra rotation of the left palm on top of the posture (radians), for experimenting:
+   * wrap = around the neck, tilt = toward the scroll, roll = about the knuckle line.
+   */
+  readonly palmOffset = { wrap: 0, tilt: 0, roll: 0 };
 
   readonly posture: Posture;
   private inv = new THREE.Matrix4();
@@ -659,9 +668,10 @@ export class Performer {
     const wrap = L.wrap;
     const qH = this.qHand.set(-0.5, -0.5, -0.5, 0.5); // X→Zl, Y→Xl, Z→Yl
     qH.premultiply(this.qi);
-    qH.multiply(this.q1.setFromAxisAngle(this.t1.set(0, 0, 1), -wrap));
-    qH.multiply(this.q1.setFromAxisAngle(this.t1.set(0, 1, 0), -p.tilt));
-    qH.multiply(this.q1.setFromAxisAngle(this.t1.set(1, 0, 0), p.roll + c.vib * 0.035));
+    const po = this.palmOffset;
+    qH.multiply(this.q1.setFromAxisAngle(this.t1.set(0, 0, 1), -(wrap + po.wrap)));
+    qH.multiply(this.q1.setFromAxisAngle(this.t1.set(0, 1, 0), -(p.tilt + po.tilt)));
+    qH.multiply(this.q1.setFromAxisAngle(this.t1.set(1, 0, 0), p.roll + po.roll + c.vib * 0.035));
 
     // index knuckle beside the fingerboard at the hand's position
     const y = spec.scale - stopDistance(spec, c.lhBase + p.knuckleSemis) + p.knuckleAlong + vib;
@@ -676,6 +686,7 @@ export class Performer {
     this.handPos.copy(this.wrist);
     this.qInv.copy(qH).invert();
     const hoverBase = 0.005 + 0.011 * this.fingerLift;
+    this.debug.pressedMiss = 0;
     FINGERS.forEach((f, i) => {
       const press = L.press[i];
       const yf = L.along[i];
@@ -688,6 +699,7 @@ export class Performer {
       this.restDir.set(1, 0, 0);
       this.curl.set(0, -1, 0);
       this.debug.fingerError[i] = solveDigit(this.root, this.t1, LEFT_HAND.lengths[f], this.restDir, this.curl, FINGER_OPTS, [b[`${f}_01_l`], b[`${f}_02_l`], b[`${f}_03_l`]]);
+      if (press > 0.98) this.debug.pressedMiss = Math.max(this.debug.pressedMiss, this.debug.fingerError[i]);
       this.debug.fingerBend[i] = lastDigit.bend;
       this.debug.fingerFlex[i] = lastDigit.flex;
     });
