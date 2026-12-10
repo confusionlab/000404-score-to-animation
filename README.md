@@ -1,2 +1,105 @@
-# 000404-score-to-animation
+# Score → Animation
+
 score-to-animation · Project Manager UUID: 81B76474-03BB-49FB-81C5-F63E3D12C40C
+
+Give it a score (MusicXML) and it animates a 3D violinist and cellist playing it, with
+real fingering, bowing, shifting, vibrato and body movement — planned the way a string
+player would plan it, then solved onto a MetaHuman-named skeleton.
+
+```bash
+npm install
+npm run dev        # open the printed URL
+npm test           # planner + baking tests
+npm run build
+```
+
+Two demo scores ship in `public/scores` (a Canon in D duet arrangement and a G major scale
+study). They are generated from a compact text notation by `npm run make-scores`. Any
+partwise `.musicxml` with violin and/or cello parts can be opened or dropped onto the page.
+
+## Pipeline
+
+```
+MusicXML ─▶ Score ─▶ Performance plan ─▶ Control curves ─▶ Pose solver ─▶ Rig
+            notes     string/finger/      smooth, baked     IK for bow,     MetaHuman
+            slurs     position, bow       per parameter     arms, fingers   bone names
+            dynamics  strokes, vibrato
+```
+
+| Stage | Code | What it decides |
+| --- | --- | --- |
+| Score | `src/score` | Notes, slurs, ties, articulations, dynamics and hairpins, tempo map |
+| Fingering | `src/perform/fingering.ts` | String, hand position and finger for every note (Viterbi search over a player's options) |
+| Bowing | `src/perform/bowing.ts` | Down/up, slurs in one bow, how much bow, where on the bow, sounding point, retakes |
+| Plan | `src/perform/plan.ts` | Combines the above, adds shifts and vibrato; exports as readable JSON |
+| Baking | `src/motion/bake.ts` | Turns the plan into smooth control curves with anticipation |
+| Solver | `src/rig/performer.ts` | Places instrument and bow, solves arms and all ten fingers per frame |
+| Rig | `src/rig/skeleton.ts` | Humanoid skeleton and mannequin mesh |
+
+### The plan is written in a musician's terms
+
+Nothing downstream of the planners works in joint angles. A note is stored as
+
+```json
+{ "pitch": "F♯4", "leftHand": { "string": "A", "position": "4th", "finger": 3,
+  "handFrame": { "firstFingerSemitonesAboveOpen": 7, "shape": "closed" },
+  "shift": { "from": "1st", "to": "4th", "semitones": 5 }, "vibrato": 0.8 },
+  "bow": { "direction": "down", "style": "legato" } }
+```
+
+and a bow stroke as direction, style, the stretch of hair used (0 = frog, 1 = tip) and the
+sounding point. The control curves keep the same vocabulary: bow position on the hair,
+string level, bow lift, hand position on the neck, and per finger its place, string and
+pressure. `Plan (JSON)` in the app exports the whole thing.
+
+The rules are ordinary playing habits: stay in a position, shift on open strings or in
+rests, keep a slur on one string, take a fifth with one finger, avoid long open strings;
+down-bow on the beat, up-bow on a pickup, spend bow by length and loudness and save enough
+for the next stroke; fingers land just before the bow moves, lower fingers stay down, idle
+fingers wait over the note they play next; players breathe in the beat before an entry.
+
+## Animation parameters
+
+| Control | Effect |
+| --- | --- |
+| Quality (Draft / Standard / High) | Bake rate of the curves (30 / 60 / 120 Hz), render resolution, shadows |
+| Smoothness | How rounded every change of direction is |
+| Anticipation | How early fingers, bow and arm prepare the next note |
+| Body movement | Breathing, sway, leaning into dynamics, nods and glances |
+| Vibrato | Vibrato width (also heard in the audio) |
+| Bow length | How much bow each stroke uses (re-plans the bowing) |
+| Finger lift | How high idle fingers rise off the string |
+
+## Rig and MetaHuman mapping
+
+The skeleton uses the Unreal / MetaHuman body bone names and hierarchy: `root`, `pelvis`,
+`spine_01`–`spine_05`, `neck_01`, `neck_02`, `head`, `clavicle_*`, `upperarm_*`,
+`lowerarm_*`, `hand_*`, `{index,middle,ring,pinky}_{metacarpal,01,02,03}_*`,
+`thumb_{01,02,03}_*`, `thigh_*`, `calf_*`, `foot_*`, `ball_*` (`_l` / `_r`).
+
+Conventions, chosen so retargeting stays simple:
+
+- metres, Y up, character faces +Z, its left is +X
+- bind pose is a T-pose with palms down
+- every bone's rest orientation is the identity, so a bone's rotation relative to the
+  character root is exactly how far that body part is turned away from the T-pose
+
+`Animation (GLB)` exports each performer as a skinned mesh with a baked 30 fps clip (one
+rotation track per bone, pelvis translation, instrument and bow transforms).
+
+To drive a MetaHuman: import the GLB, create an IK Rig for it and retarget to the MetaHuman
+body with the IK Retargeter. Bone names already match, so the chain mapping is automatic;
+set the retarget pose to a T-pose and let the retargeter absorb the axis and proportion
+differences. Twist, corrective and face bones are not part of this rig — Unreal drives them
+procedurally. Because the animation is generated from the plan, the better route later is
+to run the solver against the MetaHuman's own proportions (bone lengths and hand
+measurements live in `src/rig/skeleton.ts`) so fingertips stay exactly on the strings.
+
+## Limits
+
+- Parts are read as single lines: the top note of a chord is played, double stops are not.
+- Bowing styles covered: legato, sustained, détaché, staccato, spiccato, portato. No
+  pizzicato, harmonics or thumb position.
+- The mannequin is built from rigid segments; there is no collision handling between hands,
+  body and instrument.
+- The audio is a simple synthesiser for timing and reference, not a string sound library.

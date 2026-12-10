@@ -1,0 +1,554 @@
+import * as THREE from 'three';
+import { emptySample, type Controls, type ControlSample } from '../motion/bake';
+import {
+  bowAngle,
+  fingerboardCentreZ,
+  fingerboardWidth,
+  fingerboardZ,
+  stopDistance,
+  stringPoint,
+  type InstrumentSpec,
+} from '../perform/instruments';
+import { buildBow, buildInstrument } from '../scene/instrumentMesh';
+import { FINGER_OPTS, THUMB_OPTS, lastDigit, quatFromXY, solveDigit, solveTwoBone } from './ik';
+import { FINGERS, HumanRig, LEFT_HAND } from './skeleton';
+
+const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+const Q = () => new THREE.Quaternion();
+const lerp = (a: number, b: number, u: number) => a + (b - a) * u;
+const smooth = (u: number) => {
+  const x = Math.min(1, Math.max(0, u));
+  return x * x * x * (x * (6 * x - 15) + 10);
+};
+const euler = (x: number, y: number, z: number, order: THREE.EulerOrder = 'YXZ') => Q().setFromEuler(new THREE.Euler(x, y, z, order));
+const basisQuat = (x: THREE.Vector3, y: THREE.Vector3, z: THREE.Vector3) => Q().setFromRotationMatrix(new THREE.Matrix4().makeBasis(x, y, z));
+
+/** Posture and hand-shape constants for one instrument. Angles in radians, lengths in metres. */
+interface Posture {
+  seated: boolean;
+  pelvisY: number;
+  /** Forward lean of the whole spine. */
+  lean: number;
+  head: { pitch: number; yaw: number; roll: number };
+  /** Head turn toward the duo partner at full gaze. */
+  partnerYaw: number;
+  /** How much the torso turns to follow the bow hand. */
+  bowTwist: number;
+  bowLean: number;
+  /**
+   * Elbow swivel for the low and the high string: the angle of the elbow around the
+   * shoulder–hand line, 0 = hanging straight down, positive = out to the side and up.
+   */
+  swivelRightLow: number;
+  swivelRightHigh: number;
+  swivelLeftLow: number;
+  swivelLeftHigh: number;
+  /** Left hand: wrap around the neck (low/high string), tilt toward the scroll, roll. */
+  wrapLow: number;
+  wrapHigh: number;
+  tilt: number;
+  roll: number;
+  /** Index knuckle relative to the fingerboard edge / surface (low and high string). */
+  knuckleOutLow: number;
+  knuckleOutHigh: number;
+  knuckleUpLow: number;
+  knuckleUpHigh: number;
+  /** Knuckle offset toward the nut, in metres, plus semitones above the 1st finger. */
+  knuckleAlong: number;
+  knuckleSemis: number;
+  /** Right hand on the bow: droop at frog / tip, slant toward the tip, roll. */
+  droopFrog: number;
+  droopTip: number;
+  slant: number;
+  pronate: number;
+  /** Stick lean toward the fingerboard. */
+  bowTilt: number;
+  /** Bow at rest: frog position, tip direction, stick-side hint (character space). */
+  restFrog: THREE.Vector3;
+  restTip: THREE.Vector3;
+  restUp: THREE.Vector3;
+}
+
+const VIOLIN_POSTURE: Posture = {
+  seated: false,
+  pelvisY: 0.96,
+  lean: 0.02,
+  head: { pitch: 0.2, yaw: 0.62, roll: -0.2 },
+  partnerYaw: 0.16,
+  bowTwist: -0.1,
+  bowLean: 0,
+  swivelRightLow: 1.25,
+  swivelRightHigh: 0.7,
+  swivelLeftLow: -0.55,
+  swivelLeftHigh: -0.15,
+  wrapLow: 0.61,
+  wrapHigh: 0.11,
+  tilt: 0.41,
+  roll: 0.34,
+  knuckleOutLow: 0.0166,
+  knuckleOutHigh: 0.03,
+  knuckleUpLow: -0.003,
+  knuckleUpHigh: -0.023,
+  knuckleAlong: -0.0074,
+  knuckleSemis: 0,
+  droopFrog: 0.95,
+  droopTip: 0.5,
+  slant: 0.3,
+  pronate: 0.1,
+  bowTilt: 0.22,
+  restFrog: V(-0.3, 0.99, 0.17),
+  restTip: V(0.12, -0.9, 0.42),
+  restUp: V(-0.6, 0.1, 0.8),
+};
+
+const CELLO_POSTURE: Posture = {
+  seated: true,
+  pelvisY: 0.585,
+  lean: 0.2,
+  head: { pitch: 0.1, yaw: -0.2, roll: 0.1 },
+  partnerYaw: -0.55,
+  bowTwist: 0.24,
+  bowLean: 0.07,
+  swivelRightLow: 0.95,
+  swivelRightHigh: 1.2,
+  swivelLeftLow: 1.05,
+  swivelLeftHigh: 0.95,
+  wrapLow: 1.875,
+  wrapHigh: 1.675,
+  tilt: 0.39,
+  roll: 0.33,
+  knuckleOutLow: 0.0055,
+  knuckleOutHigh: 0.0403,
+  knuckleUpLow: 0.0566,
+  knuckleUpHigh: 0.0498,
+  knuckleAlong: 0.0027,
+  knuckleSemis: 1.5,
+  droopFrog: 0.75,
+  droopTip: 0.45,
+  slant: 0.25,
+  pronate: 0.1,
+  bowTilt: 0.16,
+  restFrog: V(-0.34, 0.66, 0.3),
+  restTip: V(0.85, 0.22, 0.48),
+  restUp: V(0, 1, 0.1),
+};
+
+/** Fingertip targets on the bow (bow frame, see `buildBow`), relative to the grip point. */
+const BOW_HOLD = {
+  gripX: 0.05,
+  index: V(0.034, -0.005, 0.011),
+  middle: V(0.012, -0.014, 0.011),
+  ring: V(-0.009, -0.015, 0.011),
+  pinky: V(-0.031, 0.011, 0.003),
+  thumb: V(0.006, -0.011, -0.003),
+};
+/** Point of the right hand that sits on the stick (hand frame). */
+const GRIP_IN_HAND = V(-0.116, -0.021, 0.002);
+const TIP_RADIUS = 0.0075;
+const HOVER_SCALE = [1, 1, 1.15, 1.4];
+
+const _m = new THREE.Matrix4();
+const _s = V();
+
+export class Performer {
+  readonly group = new THREE.Group();
+  readonly rig: HumanRig;
+  readonly instrument: THREE.Group;
+  readonly bow: THREE.Group;
+  readonly sample: ControlSample = emptySample();
+  controls: Controls | null = null;
+  fingerLift = 0.8;
+  /** Diagnostics from the last solve. */
+  readonly debug = { reachRight: 0, reachLeft: 0, fingerError: [0, 0, 0, 0], fingerBend: [0, 0, 0, 0], fingerFlex: [0, 0, 0, 0], bowFingerError: 0 };
+
+  readonly posture: Posture;
+  private inv = new THREE.Matrix4();
+  // instrument placement
+  private instRot = Q();
+  private instAnchorLocal = V(); // violin: instrument-local point that sits on the collarbone
+  private instAnchorChest = V(); // violin: the same point in the chest frame
+  private endpinLocal = V(); // cello: tip of the endpin in the instrument frame
+  private endpinFloor = V();
+  private restBowQuat = Q();
+  /** How the violin is held: direction of the scroll, and where its lower edge meets the collarbone (chest frame). */
+  readonly violinMount = { yaw: 0.6, pitch: -0.1, roll: 0.5, anchor: V(0.075, 0.125, 0.035) };
+  /** How the cello is held: steepness, lean over the left shoulder, turn toward the bow arm. */
+  readonly celloMount = { elevation: 1.06, left: 0.27, turn: 0.6, chest: V(0.065, 0.94, 0.16) };
+
+  constructor(
+    readonly spec: InstrumentSpec,
+    color: THREE.ColorRepresentation,
+  ) {
+    this.posture = spec.kind === 'cello' ? CELLO_POSTURE : VIOLIN_POSTURE;
+    this.rig = new HumanRig(color);
+    this.group.add(this.rig.group);
+    this.group.name = `${spec.kind}_player`;
+
+    let endpin = 0;
+    if (spec.kind === 'violin') this.mountViolin();
+    else endpin = this.mountCello();
+    this.instrument = buildInstrument(spec, endpin);
+    this.bow = buildBow(spec);
+    this.group.add(this.instrument, this.bow);
+
+    const p = this.posture;
+    const x = p.restTip.clone().normalize();
+    const z = V().crossVectors(x, p.restUp).normalize();
+    this.restBowQuat.copy(basisQuat(x, V().crossVectors(z, x), z));
+
+    this.setLegs();
+    if (p.seated) this.group.add(buildStool());
+    this.update(0);
+  }
+
+  setControls(c: Controls) {
+    this.controls = c;
+  }
+
+  // ------------------------------------------------------------------------ placement
+
+  mountViolin() {
+    // scroll out to the left, slightly below level; the treble side rolled down
+    const { yaw, pitch, roll, anchor } = this.violinMount;
+    const y = V(Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch));
+    const z0 = V(0, 1, 0).addScaledVector(y, -y.y).normalize();
+    const x0 = V().crossVectors(y, z0);
+    const z = z0.clone().multiplyScalar(Math.cos(roll)).addScaledVector(x0, Math.sin(roll));
+    this.instRot.copy(basisQuat(V().crossVectors(y, z), y, z));
+    this.instAnchorLocal.set(0, this.spec.body.bottom, 0);
+    this.instAnchorChest.copy(anchor);
+  }
+
+  mountCello(): number {
+    const spec = this.spec;
+    // neck over the left shoulder, body leaning back onto the chest, top turned to the bow side
+    const c = this.celloMount;
+    const y = V(c.left, Math.sin(c.elevation), -Math.cos(c.elevation)).normalize();
+    const z0 = V(0, 0, 1).addScaledVector(y, -y.z).normalize();
+    const x0 = V().crossVectors(y, z0);
+    const z = z0.clone().multiplyScalar(Math.cos(c.turn)).addScaledVector(x0, -Math.sin(c.turn));
+    const x = V().crossVectors(y, z);
+    this.instRot.copy(basisQuat(x, y, z));
+    // where the upper back edge of the body touches the chest
+    const origin = c.chest.clone().addScaledVector(y, -(spec.body.bottom + spec.body.length)).addScaledVector(z, spec.body.ribs);
+    // endpin long enough to reach the floor
+    const base = origin.clone().addScaledVector(y, spec.body.bottom).addScaledVector(z, -spec.body.ribs / 2);
+    const pin = base.y / y.y;
+    this.endpinLocal.set(0, spec.body.bottom - pin, -spec.body.ribs / 2);
+    this.endpinFloor.copy(base).addScaledVector(y, -pin);
+    return pin;
+  }
+
+  private setLegs() {
+    const b = this.rig.bones;
+    const p = this.posture;
+    b.pelvis.position.set(0, p.pelvisY, 0);
+    for (const side of ['l', 'r'] as const) {
+      const m = side === 'l' ? 1 : -1;
+      if (p.seated) {
+        const splay = 0.5 * m;
+        const thigh = euler(-Math.PI / 2 + 0.06, splay, 0);
+        const calf = euler(0.1, splay * 0.9, 0);
+        b[`thigh_${side}`].quaternion.copy(thigh);
+        b[`calf_${side}`].quaternion.copy(thigh.clone().invert().multiply(calf));
+        b[`foot_${side}`].quaternion.copy(calf.clone().invert().multiply(euler(0, splay * 1.1, 0)));
+      } else {
+        // relaxed stance, left foot a little forward and turned out
+        const thigh = euler(side === 'l' ? -0.07 : 0.03, 0.22 * m, -0.07 * m);
+        b[`thigh_${side}`].quaternion.copy(thigh);
+        b[`calf_${side}`].quaternion.copy(euler(side === 'l' ? 0.08 : 0.02, 0, 0));
+        b[`foot_${side}`].quaternion.copy(thigh.clone().multiply(b[`calf_${side}`].quaternion).invert().multiply(euler(0, 0.3 * m, 0)));
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------------ helpers
+
+  /** Pose of a bone in the performer's own space. */
+  private pose(bone: THREE.Object3D, pos: THREE.Vector3, quat: THREE.Quaternion) {
+    _m.multiplyMatrices(this.inv, bone.matrixWorld).decompose(pos, quat, _s);
+  }
+
+  // scratch
+  private pc = V();
+  private qc = Q();
+  private oi = V();
+  private qi = Q();
+  private ob = V();
+  private qb = Q();
+  private t1 = V();
+  private t2 = V();
+  private t3 = V();
+  private t4 = V();
+  private q1 = Q();
+  private q2 = Q();
+  private q3 = Q();
+  private elbow = V();
+  private wrist = V();
+  private hinge = V();
+  private sp = { x: 0, y: 0, z: 0 };
+
+  // ------------------------------------------------------------------------ the solve
+
+  /** Pose the whole performer for time `t` (seconds on the score clock). */
+  update(t: number) {
+    const c = this.controls ? this.controls.sample(t, this.sample) : this.sample;
+    const p = this.posture;
+    const spec = this.spec;
+    const b = this.rig.bones;
+    const playing = 1 - smooth(c.rest);
+    const calm = 1 - 0.5 * c.rest;
+
+    // ---- torso: lean, sway, breathing and the turn that follows the bow arm
+    const follow = (c.bowFollow - 0.42) * playing;
+    const lean = p.lean + c.lean * calm - c.breath * 0.04 + follow * p.bowLean;
+    const sway = c.sway * calm;
+    const twist = c.twist * calm + follow * p.bowTwist;
+    const spineQ = euler(lean / 5, twist / 5, sway / 5);
+    for (const n of ['spine_01', 'spine_02', 'spine_03', 'spine_04', 'spine_05']) b[n].quaternion.copy(spineQ);
+    b.pelvis.position.set(p.seated ? 0 : -sway * 0.12, p.pelvisY, 0);
+    b.pelvis.quaternion.copy(euler(0, p.seated ? 0 : twist * 0.3, p.seated ? 0 : -sway * 0.25));
+    b.clavicle_l.quaternion.copy(euler(0, 0, c.breath * 0.07));
+    b.clavicle_r.quaternion.copy(euler(0, 0, -c.breath * 0.07));
+    // head: balanced on top, with nods, the breath lift and glances at the partner
+    const hp = p.head.pitch + c.nod * 0.13 - c.breath * 0.09 - c.lean * 0.3;
+    const hy = p.head.yaw + c.gaze * p.partnerYaw * (0.6 + 0.4 * c.rest) - twist * 0.4;
+    const hr = p.head.roll - sway * 0.5;
+    const neckQ = euler(hp * 0.25, hy * 0.25, hr * 0.25);
+    b.neck_01.quaternion.copy(neckQ);
+    b.neck_02.quaternion.copy(neckQ);
+    b.head.quaternion.copy(euler(hp * 0.5, hy * 0.5, hr * 0.5));
+
+    this.group.updateMatrixWorld(true);
+    this.inv.copy(this.group.matrixWorld).invert();
+
+    // ---- instrument
+    const { oi, qi } = this;
+    this.pose(b.spine_05, this.pc, this.qc);
+    if (spec.kind === 'violin') {
+      // carried on the collarbone: it moves with the chest and lifts a little with the breath
+      this.q1.copy(euler(-c.breath * 0.05 + c.nod * 0.02, 0, 0));
+      qi.copy(this.qc).multiply(this.q1).multiply(this.instRot);
+      oi.copy(this.instAnchorChest).applyQuaternion(this.qc).add(this.pc);
+      oi.sub(this.t1.copy(this.instAnchorLocal).applyQuaternion(qi));
+    } else {
+      // pivots on the endpin and follows the torso
+      this.q1.copy(euler(c.lean * 0.3 - c.breath * 0.015, twist * 0.25, sway * 0.55));
+      qi.copy(this.q1).multiply(this.instRot);
+      oi.copy(this.endpinFloor).sub(this.t1.copy(this.endpinLocal).applyQuaternion(qi));
+    }
+    this.instrument.position.copy(oi);
+    this.instrument.quaternion.copy(qi);
+
+    this.solveBow(c, playing);
+    this.solveRightArm(c, playing);
+    this.solveLeftArm(c);
+  }
+
+  /** Bow on the string: contact point, string level (bow plane), sounding point, lift. */
+  private solveBow(c: ControlSample, playing: number) {
+    const spec = this.spec;
+    const p = this.posture;
+    const side = spec.bow.frogSide;
+    const theta = bowAngle(spec, c.bowLevel);
+    const yc = lerp(spec.contactFar, spec.contactNear, c.bowContact);
+    const P = stringPoint(spec, c.bowLevel, yc, this.sp);
+    // tangent and normal of the bridge curve at this string level
+    const xb = this.t1.set(-side * Math.cos(theta), 0, side * Math.sin(theta)); // frog → tip
+    const n = this.t2.set(Math.sin(theta), 0, Math.cos(theta));
+    const z0 = this.t3.crossVectors(xb, n);
+    const tilt = p.bowTilt * (1.25 - 0.6 * c.bowPos) * side;
+    const yb = this.t4.copy(n).multiplyScalar(Math.cos(tilt)).addScaledVector(z0, Math.sin(tilt));
+    const zb = z0.crossVectors(xb, yb);
+    this.q1.copy(basisQuat(xb, yb, zb));
+    const s = (0.035 + 0.93 * c.bowPos) * spec.bow.hair;
+    const lift = c.bowLift + spec.stringRadius;
+    this.ob.set(P.x, P.y, P.z).addScaledVector(xb, -s).addScaledVector(n, lift);
+    this.ob.applyQuaternion(this.qi).add(this.oi);
+    this.qb.copy(this.qi).multiply(this.q1);
+    if (playing < 0.999) {
+      // long rest: the bow comes away from the instrument
+      this.ob.lerp(p.restFrog, 1 - playing);
+      this.qb.slerp(this.restBowQuat, 1 - playing);
+    }
+    this.bow.position.copy(this.ob);
+    this.bow.quaternion.copy(this.qb);
+  }
+
+  private solveArm(side: 'l' | 'r', wristTarget: THREE.Vector3, handQuat: THREE.Quaternion, swivel: number): number {
+    const b = this.rig.bones;
+    const m = side === 'l' ? 1 : -1;
+    const clav = b[`clavicle_${side}`];
+    const upper = b[`upperarm_${side}`];
+    const lower = b[`lowerarm_${side}`];
+    const hand = b[`hand_${side}`];
+    const shoulder = this.t1;
+    const qClav = this.q1;
+    this.pose(upper, shoulder, this.q2);
+    this.pose(clav, this.t2, qClav);
+    // elbow direction: "down" (a little back), swung around the shoulder–hand line
+    const axis = this.t2.subVectors(wristTarget, shoulder).normalize();
+    const pole = this.pole.set(0, -1, -0.3);
+    pole.addScaledVector(axis, -pole.dot(axis)).normalize().applyAxisAngle(axis, m * swivel);
+    const reach = solveTwoBone(shoulder, wristTarget, pole, this.rig.upperArm, this.rig.forearm, this.elbow, this.wrist, this.hinge);
+
+    const qU = this.q2;
+    const x = this.t2.subVectors(this.elbow, shoulder).multiplyScalar(m);
+    quatFromXY(x, this.t3.copy(this.hinge).multiplyScalar(m), qU);
+    const qF = this.q3;
+    x.subVectors(this.wrist, this.elbow).multiplyScalar(m);
+    quatFromXY(x, this.t3.set(0, 1, 0).applyQuaternion(handQuat), qF);
+
+    upper.quaternion.copy(qClav).invert().multiply(qU);
+    lower.quaternion.copy(qU).invert().multiply(qF);
+    hand.quaternion.copy(qF).invert().multiply(handQuat);
+    return reach;
+  }
+
+  private qHand = Q();
+  private handPos = V();
+  private pole = V();
+  private tgt = V();
+  private root = V();
+  private restDir = V();
+  private curl = V();
+  private qInv = Q();
+
+  /** Right hand holds the bow at the frog; the arm follows wherever the bow has to be. */
+  private solveRightArm(c: ControlSample, playing: number) {
+    const p = this.posture;
+    const spec = this.spec;
+    const b = this.rig.bones;
+    const u = c.bowPos;
+    const droop = lerp(p.droopFrog, p.droopTip, u);
+    // hand frame on the bow: index side toward the tip, back of the hand away from the hair
+    const qH = this.qHand.set(0, 0.7071068, 0, 0.7071068); // X→−Zb, Y→Yb, Z→Xb
+    qH.premultiply(this.qb);
+    qH.multiply(this.q1.setFromAxisAngle(this.t1.set(0, 0, 1), droop));
+    qH.multiply(this.q1.setFromAxisAngle(this.t1.set(0, 1, 0), p.slant));
+    qH.multiply(this.q1.setFromAxisAngle(this.t1.set(1, 0, 0), p.pronate));
+
+    const grip = this.tgt.set(BOW_HOLD.gripX, spec.bow.stickHeight, 0).applyQuaternion(this.qb).add(this.ob);
+    const wristTarget = this.handPos.copy(GRIP_IN_HAND).applyQuaternion(qH).negate().add(grip);
+
+    const low = 1 - c.bowLevel / (spec.strings.length - 1);
+    const swivel = lerp(0.35, lerp(p.swivelRightHigh, p.swivelRightLow, low), playing);
+    this.debug.reachRight = this.solveArm('r', wristTarget, qH, swivel);
+
+    // fingers wrap the stick where a player places them
+    this.handPos.copy(this.wrist);
+    this.qInv.copy(qH).invert();
+    const hold: [string, THREE.Vector3][] = [
+      ['index', BOW_HOLD.index],
+      ['middle', BOW_HOLD.middle],
+      ['ring', BOW_HOLD.ring],
+      ['pinky', BOW_HOLD.pinky],
+    ];
+    this.restDir.set(-1, 0, 0);
+    this.curl.set(0, -1, 0);
+    let err = 0;
+    for (const [name, off] of hold) {
+      const f = name as (typeof FINGERS)[number];
+      this.toHand(this.t1.set(BOW_HOLD.gripX + off.x, spec.bow.stickHeight + off.y, off.z), this.qb, this.ob);
+      const k = LEFT_HAND.mcp[f];
+      this.root.set(-k[0], k[1], k[2]);
+      err = Math.max(err, solveDigit(this.root, this.t1, LEFT_HAND.lengths[f], this.restDir, this.curl, FINGER_OPTS, [b[`${f}_01_r`], b[`${f}_02_r`], b[`${f}_03_r`]]));
+    }
+    this.debug.bowFingerError = err;
+    this.toHand(this.t1.set(BOW_HOLD.gripX + BOW_HOLD.thumb.x, spec.bow.stickHeight + BOW_HOLD.thumb.y, BOW_HOLD.thumb.z), this.qb, this.ob);
+    this.solveThumb('r', this.t1);
+  }
+
+  /** Convert a point given in some frame (rotation q, origin o) into the current hand frame. */
+  private toHand(local: THREE.Vector3, q: THREE.Quaternion, o: THREE.Vector3) {
+    return local.applyQuaternion(q).add(o).sub(this.handPos).applyQuaternion(this.qInv);
+  }
+
+  private solveThumb(side: 'l' | 'r', targetInHand: THREE.Vector3) {
+    const b = this.rig.bones;
+    const m = side === 'l' ? 1 : -1;
+    const r = LEFT_HAND.thumbRoot;
+    const d = LEFT_HAND.thumbDir;
+    this.root.set(m * r[0], r[1], r[2]);
+    this.restDir.set(m * d[0], d[1], d[2]).normalize();
+    this.curl.set(m * 0.55, -0.55, -0.63).normalize();
+    solveDigit(this.root, targetInHand, LEFT_HAND.thumbLengths, this.restDir, this.curl, THUMB_OPTS, [b[`thumb_01_${side}`], b[`thumb_02_${side}`], b[`thumb_03_${side}`]]);
+  }
+
+  /** Left hand: a hand frame placed on the neck by position and string, fingers on their notes. */
+  private solveLeftArm(c: ControlSample) {
+    const p = this.posture;
+    const spec = this.spec;
+    const b = this.rig.bones;
+    const low = 1 - c.lhString / (spec.strings.length - 1);
+    const vib = c.vib * spec.vibratoTravel;
+
+    // hand orientation relative to the neck
+    const high = Math.max(0, c.lhBase - 6);
+    const wrap = lerp(p.wrapHigh, p.wrapLow, low) + (spec.kind === 'violin' ? 0.05 * high : 0);
+    const qH = this.qHand.set(-0.5, -0.5, -0.5, 0.5); // X→Zl, Y→Xl, Z→Yl
+    qH.premultiply(this.qi);
+    qH.multiply(this.q1.setFromAxisAngle(this.t1.set(0, 0, 1), -wrap));
+    qH.multiply(this.q1.setFromAxisAngle(this.t1.set(0, 1, 0), -p.tilt));
+    qH.multiply(this.q1.setFromAxisAngle(this.t1.set(1, 0, 0), p.roll + c.vib * 0.035));
+
+    // index knuckle beside the fingerboard at the hand's position
+    const y = spec.scale - stopDistance(spec, c.lhBase + p.knuckleSemis) + p.knuckleAlong + vib;
+    const kx = fingerboardWidth(spec, y) / 2 + lerp(p.knuckleOutHigh, p.knuckleOutLow, low);
+    const kz = fingerboardCentreZ(spec, y) + lerp(p.knuckleUpHigh, p.knuckleUpLow, low);
+    const knuckle = this.tgt.set(kx, y, kz).applyQuaternion(this.qi).add(this.oi);
+    const k = LEFT_HAND.mcp.index;
+    const wristTarget = this.handPos.set(k[0], k[1], k[2]).applyQuaternion(qH).negate().add(knuckle);
+
+    this.debug.reachLeft = this.solveArm('l', wristTarget, qH, lerp(p.swivelLeftHigh, p.swivelLeftLow, low));
+
+    this.handPos.copy(this.wrist);
+    this.qInv.copy(qH).invert();
+    const hoverBase = 0.005 + 0.011 * this.fingerLift;
+    FINGERS.forEach((f, i) => {
+      const press = c.fPress[i];
+      const yf = spec.scale - stopDistance(spec, c.fStop[i]) + vib * 0.3 * press;
+      const sp = stringPoint(spec, c.fString[i], yf, this.sp);
+      const down = fingerboardZ(spec, sp.x, yf) + spec.stringRadius * 2 + TIP_RADIUS;
+      const up = sp.z + TIP_RADIUS + hoverBase * HOVER_SCALE[i];
+      this.toHand(this.t1.set(sp.x, yf, lerp(up, down, press)), this.qi, this.oi);
+      const mcp = LEFT_HAND.mcp[f];
+      this.root.set(mcp[0], mcp[1], mcp[2]);
+      this.restDir.set(1, 0, 0);
+      this.curl.set(0, -1, 0);
+      this.debug.fingerError[i] = solveDigit(this.root, this.t1, LEFT_HAND.lengths[f], this.restDir, this.curl, FINGER_OPTS, [b[`${f}_01_l`], b[`${f}_02_l`], b[`${f}_03_l`]]);
+      this.debug.fingerBend[i] = lastDigit.bend;
+      this.debug.fingerFlex[i] = lastDigit.flex;
+    });
+
+    // thumb: beside the neck on the violin, behind it on the cello
+    const ty = spec.scale - stopDistance(spec, c.lhBase + (spec.kind === 'cello' ? 1 : 0.3)) + vib * 0.5;
+    if (spec.kind === 'violin') {
+      this.t1.set(-fingerboardWidth(spec, ty) / 2 - 0.007, ty, fingerboardCentreZ(spec, ty) - 0.004);
+    } else {
+      this.t1.set(0.002, ty, fingerboardCentreZ(spec, ty) - spec.fingerboardThickness - 0.03);
+    }
+    this.toHand(this.t1, this.qi, this.oi);
+    this.solveThumb('l', this.t1);
+  }
+}
+
+function buildStool(): THREE.Group {
+  const g = new THREE.Group();
+  g.name = 'stool';
+  const mat = new THREE.MeshStandardMaterial({ color: 0x2a2623, roughness: 0.7 });
+  const seat = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.05, 28), mat);
+  seat.position.set(0, 0.475, -0.03);
+  g.add(seat);
+  for (let i = 0; i < 4; i++) {
+    const a = Math.PI / 4 + (i * Math.PI) / 2;
+    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.013, 0.013, 0.46, 8), mat);
+    leg.position.set(Math.cos(a) * 0.15, 0.23, Math.sin(a) * 0.15 - 0.03);
+    g.add(leg);
+  }
+  g.traverse((o) => {
+    o.castShadow = true;
+    o.receiveShadow = true;
+  });
+  return g;
+}
