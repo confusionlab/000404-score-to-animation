@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { emptySample, type Controls, type ControlSample } from '../motion/bake';
+import { Derivative, Spring } from '../motion/secondary';
 import {
   bowAngle,
   fingerboardCentreZ,
@@ -145,6 +146,67 @@ const BOW_HOLD = {
 /** Point of the right hand that sits on the stick (hand frame). */
 const GRIP_IN_HAND = V(-0.116, -0.021, 0.002);
 const TIP_RADIUS = 0.0075;
+
+/** Every value the solver reads that is allowed to carry momentum. */
+interface Loose {
+  lean: number;
+  sway: number;
+  twist: number;
+  headPitch: number;
+  headYaw: number;
+  headRoll: number;
+  /** Right elbow swivel and bow-hand wrist droop. */
+  swivelR: number;
+  droop: number;
+  /** Left elbow swivel and how far the hand wraps around the neck. */
+  swivelL: number;
+  wrap: number;
+  /** Per finger: pressure, place along the string (metres from the bridge) and string. */
+  press: number[];
+  along: number[];
+  string: number[];
+}
+const looseZero = (): Loose => ({
+  lean: 0, sway: 0, twist: 0, headPitch: 0, headYaw: 0, headRoll: 0, swivelR: 0, droop: 0, swivelL: 0, wrap: 0,
+  press: [0, 0, 0, 0], along: [0, 0, 0, 0], string: [0, 0, 0, 0],
+});
+
+/**
+ * How each part responds: natural frequency (Hz) and damping ratio. Heavy parts are slow,
+ * fingers are quick; damping under 1 gives the small overshoot of a real limb settling.
+ */
+const SPRINGS = {
+  lean: [1.3, 0.55],
+  sway: [1.1, 0.5],
+  twist: [1.4, 0.45],
+  headPitch: [1.8, 0.45],
+  headYaw: [1.6, 0.45],
+  headRoll: [1.8, 0.45],
+  swivelR: [1.8, 0.5],
+  droop: [3.2, 0.35],
+  swivelL: [1.6, 0.5],
+  wrap: [3.0, 0.45],
+  press: [11, 0.4],
+  along: [9, 0.4],
+  string: [7, 0.45],
+} as const;
+
+/** How hard one part's motion pushes another (acceleration in → acceleration out). */
+const PUSH = {
+  /** The bow arm accelerating turns the trunk the other way. */
+  bowToTwist: -0.03,
+  /** The elbow and the wrist trail the bow through a bow change. */
+  bowToSwivel: 0.45,
+  bowToDroop: 4.5,
+  /** The head keeps still in space while the trunk moves under it. */
+  trunkToHead: -0.5,
+  /** A shift swings the left elbow and rolls the hand. */
+  shiftToSwivel: 0.4,
+  shiftToWrap: 1.5,
+};
+
+const SIM_STEP = 1 / 240;
+const SIM_WARMUP = 1.5;
 const HOVER_SCALE = [1, 1, 1.15, 1.4];
 
 const _m = new THREE.Matrix4();
@@ -158,6 +220,8 @@ export class Performer {
   readonly sample: ControlSample = emptySample();
   controls: Controls | null = null;
   fingerLift = 0.8;
+  /** Mass of the loose parts: 0 = rigid (pure plan), 1 = natural, higher = heavier. */
+  inertia = 0.8;
   /** Diagnostics from the last solve. */
   readonly debug = { reachRight: 0, reachLeft: 0, fingerError: [0, 0, 0, 0], fingerBend: [0, 0, 0, 0], fingerFlex: [0, 0, 0, 0], bowFingerError: 0 };
 
@@ -203,6 +267,118 @@ export class Performer {
 
   setControls(c: Controls) {
     this.controls = c;
+    this.simT = NaN;
+  }
+
+  // ------------------------------------------------------------------------ secondary motion
+
+  private springs = Object.fromEntries(
+    Object.entries(SPRINGS).map(([k, [hz, z]]) =>
+      k === 'press' || k === 'along' || k === 'string'
+        ? [k, [0, 1, 2, 3].map(() => (k === 'press' ? new Spring(hz, z, -0.8, 1) : new Spring(hz, z)))]
+        : [k, new Spring(hz, z)],
+    ),
+  ) as { [K in keyof Loose]: Loose[K] extends number[] ? Spring[] : Spring };
+  private bowD = new Derivative();
+  private handD = new Derivative();
+  private simT = NaN;
+  private simSample = emptySample();
+  private rawLoose = looseZero();
+  private loose = looseZero();
+
+  /** The planned (rigid) value of every loose part, straight from the controls. */
+  private planLoose(c: ControlSample, out: Loose): Loose {
+    const p = this.posture;
+    const spec = this.spec;
+    const playing = 1 - smooth(c.rest);
+    const calm = 1 - 0.5 * c.rest;
+    const follow = (c.bowFollow - 0.42) * playing;
+    out.lean = p.lean + c.lean * calm - c.breath * 0.04 + follow * p.bowLean;
+    out.sway = c.sway * calm;
+    out.twist = c.twist * calm + follow * p.bowTwist;
+    out.headPitch = p.head.pitch + c.nod * 0.13 - c.breath * 0.09 - c.lean * 0.3;
+    out.headYaw = p.head.yaw + c.gaze * p.partnerYaw * (0.6 + 0.4 * c.rest) - out.twist * 0.4;
+    out.headRoll = p.head.roll - out.sway * 0.5;
+    const lowR = 1 - c.bowLevel / (spec.strings.length - 1);
+    out.swivelR = lerp(0.35, lerp(p.swivelRightHigh, p.swivelRightLow, lowR), playing);
+    out.droop = lerp(p.droopFrog, p.droopTip, c.bowPos);
+    const lowL = 1 - c.lhString / (spec.strings.length - 1);
+    out.swivelL = lerp(p.swivelLeftHigh, p.swivelLeftLow, lowL);
+    out.wrap = lerp(p.wrapHigh, p.wrapLow, lowL) + (spec.kind === 'violin' ? 0.05 * Math.max(0, c.lhBase - 6) : 0);
+    const vib = c.vib * spec.vibratoTravel;
+    for (let i = 0; i < 4; i++) {
+      const press = c.fPress[i];
+      out.press[i] = press;
+      // a stopped finger rolls a little with the vibrato, a lifted one is carried by the hand
+      out.along[i] = spec.scale - stopDistance(spec, c.fStop[i]) + vib * (1 - 0.7 * press);
+      out.string[i] = c.fString[i];
+    }
+    return out;
+  }
+
+  /** Run the springs forward to time `t` (warming up from a little earlier after a jump). */
+  private simulate(t: number) {
+    if (this.inertia < 0.02 || !this.controls) {
+      this.planLoose(this.sample, this.loose);
+      this.simT = NaN;
+      return;
+    }
+    // below this the stiffest springs (fingers) would need smaller steps to stay stable
+    const mass = Math.max(0.15, this.inertia);
+    const sp = this.springs;
+    const scalars = ['lean', 'sway', 'twist', 'headPitch', 'headYaw', 'headRoll', 'swivelR', 'droop', 'swivelL', 'wrap'] as const;
+    const fingers = ['press', 'along', 'string'] as const;
+    const S = this.simSample;
+    const R = this.rawLoose;
+    const hair = this.spec.bow.hair;
+    const handAlong = (c: ControlSample) => this.spec.scale - stopDistance(this.spec, c.lhBase) + c.vib * this.spec.vibratoTravel;
+
+    if (!(t >= this.simT && t - this.simT < 0.5)) {
+      // after a seek: start at rest a moment earlier and let the motion build up
+      const t0 = Math.max(this.controls.t0, t - SIM_WARMUP);
+      this.controls.sample(t0, S);
+      this.planLoose(S, R);
+      for (const k of scalars) sp[k].reset(R[k]);
+      for (const k of fingers) for (let i = 0; i < 4; i++) sp[k][i].reset(R[k][i]);
+      this.bowD.reset(S.bowPos * hair);
+      this.handD.reset(handAlong(S));
+      this.simT = t0;
+    }
+
+    const steps = Math.ceil((t - this.simT) / SIM_STEP - 1e-9);
+    const h = steps > 0 ? (t - this.simT) / steps : 0;
+    for (let n = 1; n <= steps; n++) {
+      const c = this.controls.sample(this.simT + n * h, S);
+      this.planLoose(c, R);
+      this.bowD.step(c.bowPos * hair, h);
+      this.handD.step(handAlong(c), h);
+      const bowAcc = this.bowD.acc * (1 - smooth(c.rest));
+      const handAcc = this.handD.acc;
+
+      sp.lean.step(R.lean, h, mass);
+      sp.sway.step(R.sway, h, mass);
+      sp.twist.step(R.twist, h, mass, PUSH.bowToTwist * bowAcc);
+      sp.headPitch.step(R.headPitch, h, mass, PUSH.trunkToHead * sp.lean.a);
+      sp.headYaw.step(R.headYaw, h, mass, PUSH.trunkToHead * sp.twist.a);
+      sp.headRoll.step(R.headRoll, h, mass, PUSH.trunkToHead * sp.sway.a);
+      sp.swivelR.step(R.swivelR, h, mass, PUSH.bowToSwivel * bowAcc);
+      sp.droop.step(R.droop, h, mass, PUSH.bowToDroop * bowAcc);
+      sp.swivelL.step(R.swivelL, h, mass, PUSH.shiftToSwivel * handAcc);
+      sp.wrap.step(R.wrap, h, mass, PUSH.shiftToWrap * handAcc);
+      for (const k of fingers) for (let i = 0; i < 4; i++) sp[k][i].step(R[k][i], h, mass);
+    }
+    this.simT = t;
+
+    const L = this.loose;
+    for (const k of scalars) L[k] = sp[k].x;
+    // a finger pressed on the string is held there by the string: only free fingers swing
+    this.planLoose(this.sample, R);
+    for (let i = 0; i < 4; i++) {
+      const held = R.press[i];
+      L.press[i] = Math.min(1, Math.max(sp.press[i].x, held > 0.98 ? held : -1));
+      L.along[i] = lerp(sp.along[i].x, R.along[i], held);
+      L.string[i] = lerp(sp.string[i].x, R.string[i], held);
+    }
   }
 
   // ------------------------------------------------------------------------ placement
@@ -293,17 +469,15 @@ export class Performer {
   /** Pose the whole performer for time `t` (seconds on the score clock). */
   update(t: number) {
     const c = this.controls ? this.controls.sample(t, this.sample) : this.sample;
+    this.simulate(t);
+    const L = this.loose;
     const p = this.posture;
     const spec = this.spec;
     const b = this.rig.bones;
     const playing = 1 - smooth(c.rest);
-    const calm = 1 - 0.5 * c.rest;
 
     // ---- torso: lean, sway, breathing and the turn that follows the bow arm
-    const follow = (c.bowFollow - 0.42) * playing;
-    const lean = p.lean + c.lean * calm - c.breath * 0.04 + follow * p.bowLean;
-    const sway = c.sway * calm;
-    const twist = c.twist * calm + follow * p.bowTwist;
+    const { lean, sway, twist } = L;
     const spineQ = euler(lean / 5, twist / 5, sway / 5);
     for (const n of ['spine_01', 'spine_02', 'spine_03', 'spine_04', 'spine_05']) b[n].quaternion.copy(spineQ);
     b.pelvis.position.set(p.seated ? 0 : -sway * 0.12, p.pelvisY, 0);
@@ -311,9 +485,9 @@ export class Performer {
     b.clavicle_l.quaternion.copy(euler(0, 0, c.breath * 0.07));
     b.clavicle_r.quaternion.copy(euler(0, 0, -c.breath * 0.07));
     // head: balanced on top, with nods, the breath lift and glances at the partner
-    const hp = p.head.pitch + c.nod * 0.13 - c.breath * 0.09 - c.lean * 0.3;
-    const hy = p.head.yaw + c.gaze * p.partnerYaw * (0.6 + 0.4 * c.rest) - twist * 0.4;
-    const hr = p.head.roll - sway * 0.5;
+    const hp = L.headPitch;
+    const hy = L.headYaw;
+    const hr = L.headRoll;
     const neckQ = euler(hp * 0.25, hy * 0.25, hr * 0.25);
     b.neck_01.quaternion.copy(neckQ);
     b.neck_02.quaternion.copy(neckQ);
@@ -419,8 +593,7 @@ export class Performer {
     const p = this.posture;
     const spec = this.spec;
     const b = this.rig.bones;
-    const u = c.bowPos;
-    const droop = lerp(p.droopFrog, p.droopTip, u);
+    const droop = this.loose.droop;
     // hand frame on the bow: index side toward the tip, back of the hand away from the hair
     const qH = this.qHand.set(0, 0.7071068, 0, 0.7071068); // X→−Zb, Y→Yb, Z→Xb
     qH.premultiply(this.qb);
@@ -431,9 +604,7 @@ export class Performer {
     const grip = this.tgt.set(BOW_HOLD.gripX, spec.bow.stickHeight, 0).applyQuaternion(this.qb).add(this.ob);
     const wristTarget = this.handPos.copy(GRIP_IN_HAND).applyQuaternion(qH).negate().add(grip);
 
-    const low = 1 - c.bowLevel / (spec.strings.length - 1);
-    const swivel = lerp(0.35, lerp(p.swivelRightHigh, p.swivelRightLow, low), playing);
-    this.debug.reachRight = this.solveArm('r', wristTarget, qH, swivel);
+    this.debug.reachRight = this.solveArm('r', wristTarget, qH, this.loose.swivelR);
 
     // fingers wrap the stick where a player places them
     this.handPos.copy(this.wrist);
@@ -480,12 +651,12 @@ export class Performer {
     const p = this.posture;
     const spec = this.spec;
     const b = this.rig.bones;
+    const L = this.loose;
     const low = 1 - c.lhString / (spec.strings.length - 1);
     const vib = c.vib * spec.vibratoTravel;
 
     // hand orientation relative to the neck
-    const high = Math.max(0, c.lhBase - 6);
-    const wrap = lerp(p.wrapHigh, p.wrapLow, low) + (spec.kind === 'violin' ? 0.05 * high : 0);
+    const wrap = L.wrap;
     const qH = this.qHand.set(-0.5, -0.5, -0.5, 0.5); // X→Zl, Y→Xl, Z→Yl
     qH.premultiply(this.qi);
     qH.multiply(this.q1.setFromAxisAngle(this.t1.set(0, 0, 1), -wrap));
@@ -500,15 +671,15 @@ export class Performer {
     const k = LEFT_HAND.mcp.index;
     const wristTarget = this.handPos.set(k[0], k[1], k[2]).applyQuaternion(qH).negate().add(knuckle);
 
-    this.debug.reachLeft = this.solveArm('l', wristTarget, qH, lerp(p.swivelLeftHigh, p.swivelLeftLow, low));
+    this.debug.reachLeft = this.solveArm('l', wristTarget, qH, L.swivelL);
 
     this.handPos.copy(this.wrist);
     this.qInv.copy(qH).invert();
     const hoverBase = 0.005 + 0.011 * this.fingerLift;
     FINGERS.forEach((f, i) => {
-      const press = c.fPress[i];
-      const yf = spec.scale - stopDistance(spec, c.fStop[i]) + vib * 0.3 * press;
-      const sp = stringPoint(spec, c.fString[i], yf, this.sp);
+      const press = L.press[i];
+      const yf = L.along[i];
+      const sp = stringPoint(spec, L.string[i], yf, this.sp);
       const down = fingerboardZ(spec, sp.x, yf) + spec.stringRadius * 2 + TIP_RADIUS;
       const up = sp.z + TIP_RADIUS + hoverBase * HOVER_SCALE[i];
       this.toHand(this.t1.set(sp.x, yf, lerp(up, down, press)), this.qi, this.oi);

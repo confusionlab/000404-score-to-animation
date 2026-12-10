@@ -63,12 +63,25 @@ fingers wait over the note they play next; players breathe in the beat before an
 | Control | Effect |
 | --- | --- |
 | Quality (Draft / Standard / High) | Bake rate of the curves (30 / 60 / 120 Hz), render resolution, shadows |
-| Smoothness | How rounded every change of direction is |
+| Smoothness | How rounded every change of direction is (in the plan curves) |
 | Anticipation | How early fingers, bow and arm prepare the next note |
 | Body movement | Breathing, sway, leaning into dynamics, nods and glances |
 | Vibrato | Vibrato width (also heard in the audio) |
 | Bow length | How much bow each stroke uses (re-plans the bowing) |
 | Finger lift | How high idle fingers rise off the string |
+| Inertia | Weight of body, arms and fingers: lag, follow-through and settle (0 = rigid) |
+
+### Secondary motion
+
+Between the control curves and the solver, every loose degree of freedom is a damped
+spring chasing its planned value (`src/motion/secondary.ts`): trunk lean/sway/twist, head,
+both elbows, the bow-hand wrist, the left-hand wrap, and each finger's pressure, place and
+string. Heavy parts are slow and soft, fingers quick, and damping below critical gives the
+small overshoot of a limb settling. A few physical couplings push one part from another:
+bow changes swing the elbow and flick the wrist and turn the trunk, the head counters
+the trunk, a shift swings the left elbow. Breathing never stops, so the springs always have
+something gentle to carry. A pressed finger and the bow's contact point are held exactly; only
+free parts swing. `Inertia` is the mass in ω = 2π·f/√mass (0 bypasses the layer).
 
 ## Rig and MetaHuman mapping
 

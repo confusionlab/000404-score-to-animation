@@ -31,6 +31,7 @@ const SLIDERS: { key: keyof AnimParams; label: string; min: number; max: number;
   { key: 'vibrato', label: 'Vibrato', min: 0, max: 1.5, hint: 'Width of the left-hand vibrato' },
   { key: 'bowAmount', label: 'Bow length', min: 0.5, max: 1.5, hint: 'How much bow each stroke uses' },
   { key: 'fingerLift', label: 'Finger lift', min: 0, max: 1.5, hint: 'How high idle fingers rise off the string' },
+  { key: 'inertia', label: 'Inertia', min: 0, max: 1.5, hint: 'Weight of body, arms and fingers: lag, follow-through and settle (0 = rigid)' },
 ];
 
 // ------------------------------------------------------------------------------------ state
@@ -86,6 +87,7 @@ function rebake() {
   const q = QUALITY[quality];
   performers.forEach(({ performer, part }) => {
     performer.fingerLift = params.fingerLift;
+    performer.inertia = params.inertia;
     performer.setControls(bakeControls(part, score!, { ...params, sampleRate: q.sampleRate }));
   });
 }

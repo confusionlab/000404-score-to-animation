@@ -18,6 +18,8 @@ export interface AnimParams {
   bowAmount: number;
   /** 0..1.5 — how high idle fingers lift off the string. */
   fingerLift: number;
+  /** 0..1.5 — mass of the body, arms and fingers: lag, follow-through and settle (0 = rigid). */
+  inertia: number;
 }
 
 export const DEFAULT_PARAMS: AnimParams = {
@@ -28,6 +30,7 @@ export const DEFAULT_PARAMS: AnimParams = {
   vibrato: 0.8,
   bowAmount: 1,
   fingerLift: 0.8,
+  inertia: 0.8,
 };
 
 export const PRE_ROLL = 2.4;
@@ -395,6 +398,10 @@ export function bakeControls(pp: PartPlan, score: Score, params: AnimParams): Co
   gaze.bump(lastEnd - 0.1, 1.4, 1);
   const bodySigma = 0.1 + 0.14 * sm;
   [lean, sway, twist, breath, nod, gaze].forEach((t) => t.smooth(bodySigma));
+  // quiet breathing never stops: about 14 breaths a minute, the rate drifting a little.
+  // It is the one thing a player cannot hold still, and the springs in the solver carry
+  // it out into the shoulders, arms and head.
+  breath.map((v, t) => v + expr * 0.3 * Math.sin(2 * Math.PI * 0.23 * t + 0.9 * Math.sin(0.13 * t + ph) + ph * 2));
 
   return new Controls(
     tA,
