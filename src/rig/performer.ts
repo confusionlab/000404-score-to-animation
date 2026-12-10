@@ -11,8 +11,10 @@ import {
   type InstrumentSpec,
 } from '../perform/instruments';
 import { buildBow, buildInstrument } from '../scene/instrumentMesh';
+import { emptyTargets, TargetView } from '../scene/targetView';
+import type { Avatar } from './avatar';
 import { FINGER_OPTS, THUMB_OPTS, lastDigit, quatFromXY, solveDigit, solveTwoBone } from './ik';
-import { FINGERS, HumanRig, LEFT_HAND } from './skeleton';
+import { DEFAULT_PROPORTIONS, FINGERS, HumanRig, LEFT_HAND, type Proportions } from './skeleton';
 
 const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
 const Q = () => new THREE.Quaternion();
@@ -222,6 +224,8 @@ export class Performer {
   fingerLift = 0.8;
   /** Mass of the loose parts: 0 = rigid (pure plan), 1 = natural, higher = heavier. */
   inertia = 0.8;
+  /** Realistic body that follows the solved skeleton every frame (see `avatar.ts`). */
+  avatar: Avatar | null = null;
   /** Diagnostics from the last solve. */
   readonly debug = {
     reachRight: 0, reachLeft: 0, fingerError: [0, 0, 0, 0], fingerBend: [0, 0, 0, 0], fingerFlex: [0, 0, 0, 0], bowFingerError: 0,
@@ -233,6 +237,50 @@ export class Performer {
    * wrap = around the neck, tilt = toward the scroll, roll = about the knuckle line.
    */
   readonly palmOffset = { wrap: 0, tilt: 0, roll: 0 };
+  /** What each hand is aiming at this frame (instrument frame), for the simple instrument view. */
+  readonly targets = emptyTargets();
+  private targetView: TargetView | null = null;
+
+  /** Swap the instrument and bow for plain geometry with every contact target marked. */
+  setSimpleInstrument(on: boolean) {
+    if (on && !this.targetView) {
+      const hold = (['index', 'middle', 'ring', 'pinky', 'thumb'] as const).map((k, i) => ({
+        at: V(BOW_HOLD.gripX + BOW_HOLD[k].x, this.spec.bow.stickHeight + BOW_HOLD[k].y, BOW_HOLD[k].z),
+        finger: k === 'thumb' ? -1 : i,
+      }));
+      this.targetView = new TargetView(this.spec, hold);
+      this.group.add(this.targetView.group, this.targetView.bowGroup);
+    }
+    this.instrument.visible = !on;
+    this.bow.visible = !on;
+    if (this.targetView) {
+      this.targetView.group.visible = on;
+      this.targetView.bowGroup.visible = on;
+    }
+  }
+
+  get simpleInstrument() {
+    return !!this.targetView?.group.visible;
+  }
+
+  /** Measure where the left fingertips actually ended up and move the markers. */
+  private syncTargetView() {
+    const tv = this.targetView;
+    if (!tv || !tv.group.visible) return;
+    tv.group.position.copy(this.oi);
+    tv.group.quaternion.copy(this.qi);
+    tv.bowGroup.position.copy(this.ob);
+    tv.bowGroup.quaternion.copy(this.qb);
+    this.group.updateMatrixWorld(true);
+    this.qInv.copy(this.qi).invert();
+    FINGERS.forEach((f, i) => {
+      // end of the last phalanx: left-hand fingers point along the bone's +X
+      const tip = this.targets.tip[i].set(LEFT_HAND.lengths[f][2], 0, 0);
+      tip.applyMatrix4(this.rig.bones[`${f}_03_l`].matrixWorld).applyMatrix4(this.inv);
+      tip.sub(this.oi).applyQuaternion(this.qInv);
+    });
+    tv.update(this.targets);
+  }
 
   readonly posture: Posture;
   private inv = new THREE.Matrix4();
@@ -243,6 +291,7 @@ export class Performer {
   private endpinLocal = V(); // cello: tip of the endpin in the instrument frame
   private endpinFloor = V();
   private restBowQuat = Q();
+  private gripInHand = V();
   /** How the violin is held: direction of the scroll, and where its lower edge meets the collarbone (chest frame). */
   readonly violinMount = { yaw: 0.6, pitch: -0.1, roll: 0.5, anchor: V(0.075, 0.125, 0.035) };
   /** How the cello is held: steepness, lean over the left shoulder, turn toward the bow arm. */
@@ -251,9 +300,13 @@ export class Performer {
   constructor(
     readonly spec: InstrumentSpec,
     color: THREE.ColorRepresentation,
+    /** Arm and hand measurements of the body being animated (defaults: the mannequin). */
+    body: Proportions = DEFAULT_PROPORTIONS,
   ) {
     this.posture = spec.kind === 'cello' ? CELLO_POSTURE : VIOLIN_POSTURE;
-    this.rig = new HumanRig(color);
+    this.rig = new HumanRig(color, body);
+    // the stick sits across the fingers, so its place in the hand scales with the hand
+    this.gripInHand.copy(GRIP_IN_HAND).multiplyScalar(body.hand.mcp.middle[0] / LEFT_HAND.mcp.middle[0]);
     this.group.add(this.rig.group);
     this.group.name = `${spec.kind}_player`;
 
@@ -526,6 +579,8 @@ export class Performer {
     this.solveBow(c, playing);
     this.solveRightArm(c, playing);
     this.solveLeftArm(c);
+    this.syncTargetView();
+    this.avatar?.sync();
   }
 
   /** Bow on the string: contact point, string level (bow plane), sounding point, lift. */
@@ -536,6 +591,8 @@ export class Performer {
     const theta = bowAngle(spec, c.bowLevel);
     const yc = lerp(spec.contactFar, spec.contactNear, c.bowContact);
     const P = stringPoint(spec, c.bowLevel, yc, this.sp);
+    this.targets.bowContact.set(P.x, P.y, P.z);
+    this.targets.bowLift = c.bowLift;
     // tangent and normal of the bridge curve at this string level
     const xb = this.t1.set(-side * Math.cos(theta), 0, side * Math.sin(theta)); // frog → tip
     const n = this.t2.set(Math.sin(theta), 0, Math.cos(theta));
@@ -611,7 +668,7 @@ export class Performer {
     qH.multiply(this.q1.setFromAxisAngle(this.t1.set(1, 0, 0), p.pronate));
 
     const grip = this.tgt.set(BOW_HOLD.gripX, spec.bow.stickHeight, 0).applyQuaternion(this.qb).add(this.ob);
-    const wristTarget = this.handPos.copy(GRIP_IN_HAND).applyQuaternion(qH).negate().add(grip);
+    const wristTarget = this.handPos.copy(this.gripInHand).applyQuaternion(qH).negate().add(grip);
 
     this.debug.reachRight = this.solveArm('r', wristTarget, qH, this.loose.swivelR);
 
@@ -630,9 +687,9 @@ export class Performer {
     for (const [name, off] of hold) {
       const f = name as (typeof FINGERS)[number];
       this.toHand(this.t1.set(BOW_HOLD.gripX + off.x, spec.bow.stickHeight + off.y, off.z), this.qb, this.ob);
-      const k = LEFT_HAND.mcp[f];
+      const k = this.rig.hand.mcp[f];
       this.root.set(-k[0], k[1], k[2]);
-      err = Math.max(err, solveDigit(this.root, this.t1, LEFT_HAND.lengths[f], this.restDir, this.curl, FINGER_OPTS, [b[`${f}_01_r`], b[`${f}_02_r`], b[`${f}_03_r`]]));
+      err = Math.max(err, solveDigit(this.root, this.t1, this.rig.hand.lengths[f], this.restDir, this.curl, FINGER_OPTS, [b[`${f}_01_r`], b[`${f}_02_r`], b[`${f}_03_r`]]));
     }
     this.debug.bowFingerError = err;
     this.toHand(this.t1.set(BOW_HOLD.gripX + BOW_HOLD.thumb.x, spec.bow.stickHeight + BOW_HOLD.thumb.y, BOW_HOLD.thumb.z), this.qb, this.ob);
@@ -647,12 +704,12 @@ export class Performer {
   private solveThumb(side: 'l' | 'r', targetInHand: THREE.Vector3) {
     const b = this.rig.bones;
     const m = side === 'l' ? 1 : -1;
-    const r = LEFT_HAND.thumbRoot;
-    const d = LEFT_HAND.thumbDir;
+    const r = this.rig.hand.thumbRoot;
+    const d = this.rig.hand.thumbDir;
     this.root.set(m * r[0], r[1], r[2]);
     this.restDir.set(m * d[0], d[1], d[2]).normalize();
     this.curl.set(m * 0.55, -0.55, -0.63).normalize();
-    solveDigit(this.root, targetInHand, LEFT_HAND.thumbLengths, this.restDir, this.curl, THUMB_OPTS, [b[`thumb_01_${side}`], b[`thumb_02_${side}`], b[`thumb_03_${side}`]]);
+    solveDigit(this.root, targetInHand, this.rig.hand.thumbLengths, this.restDir, this.curl, THUMB_OPTS, [b[`thumb_01_${side}`], b[`thumb_02_${side}`], b[`thumb_03_${side}`]]);
   }
 
   /** Left hand: a hand frame placed on the neck by position and string, fingers on their notes. */
@@ -678,7 +735,7 @@ export class Performer {
     const kx = fingerboardWidth(spec, y) / 2 + lerp(p.knuckleOutHigh, p.knuckleOutLow, low);
     const kz = fingerboardCentreZ(spec, y) + lerp(p.knuckleUpHigh, p.knuckleUpLow, low);
     const knuckle = this.tgt.set(kx, y, kz).applyQuaternion(this.qi).add(this.oi);
-    const k = LEFT_HAND.mcp.index;
+    const k = this.rig.hand.mcp.index;
     const wristTarget = this.handPos.set(k[0], k[1], k[2]).applyQuaternion(qH).negate().add(knuckle);
 
     this.debug.reachLeft = this.solveArm('l', wristTarget, qH, L.swivelL);
@@ -693,12 +750,15 @@ export class Performer {
       const sp = stringPoint(spec, L.string[i], yf, this.sp);
       const down = fingerboardZ(spec, sp.x, yf) + spec.stringRadius * 2 + TIP_RADIUS;
       const up = sp.z + TIP_RADIUS + hoverBase * HOVER_SCALE[i];
-      this.toHand(this.t1.set(sp.x, yf, lerp(up, down, press)), this.qi, this.oi);
-      const mcp = LEFT_HAND.mcp[f];
+      this.t1.set(sp.x, yf, lerp(up, down, press));
+      this.targets.finger[i].copy(this.t1);
+      this.targets.press[i] = press;
+      this.toHand(this.t1, this.qi, this.oi);
+      const mcp = this.rig.hand.mcp[f];
       this.root.set(mcp[0], mcp[1], mcp[2]);
       this.restDir.set(1, 0, 0);
       this.curl.set(0, -1, 0);
-      this.debug.fingerError[i] = solveDigit(this.root, this.t1, LEFT_HAND.lengths[f], this.restDir, this.curl, FINGER_OPTS, [b[`${f}_01_l`], b[`${f}_02_l`], b[`${f}_03_l`]]);
+      this.debug.fingerError[i] = solveDigit(this.root, this.t1, this.rig.hand.lengths[f], this.restDir, this.curl, FINGER_OPTS, [b[`${f}_01_l`], b[`${f}_02_l`], b[`${f}_03_l`]]);
       if (press > 0.98) this.debug.pressedMiss = Math.max(this.debug.pressedMiss, this.debug.fingerError[i]);
       this.debug.fingerBend[i] = lastDigit.bend;
       this.debug.fingerFlex[i] = lastDigit.flex;
@@ -711,6 +771,7 @@ export class Performer {
     } else {
       this.t1.set(0.002, ty, fingerboardCentreZ(spec, ty) - spec.fingerboardThickness - 0.03);
     }
+    this.targets.thumb.copy(this.t1);
     this.toHand(this.t1, this.qi, this.oi);
     this.solveThumb('l', this.t1);
   }

@@ -5,6 +5,7 @@ import { download, exportGLB } from './export';
 import { bakeControls, DEFAULT_PARAMS, POST_ROLL, PRE_ROLL, type AnimParams } from './motion/bake';
 import { bowRegion } from './perform/bowing';
 import { buildPlan, describeLeftHand, planToJSON, type PartPlan, type PerformancePlan } from './perform/plan';
+import { Avatar } from './rig/avatar';
 import { Performer } from './rig/performer';
 import { Stage, type View } from './scene/stage';
 import { parseMusicXML } from './score/musicxml';
@@ -53,6 +54,34 @@ let timeStart = 0;
 let audioClock = false;
 
 const COLORS = { violin: 0xb9c4d6, cello: 0xd6c4b0 };
+let realisticBodies = true;
+let ghost = false;
+
+/** Show either the realistic avatar or the mannequin the solver works on. */
+function applyBody(performer: Performer) {
+  const real = realisticBodies && !!performer.avatar;
+  if (performer.avatar) {
+    performer.avatar.root.visible = real;
+    performer.avatar.setGhost(ghost);
+  }
+  performer.rig.mesh.visible = !real;
+  const mat = performer.rig.mesh.material as THREE.MeshStandardMaterial;
+  mat.transparent = ghost;
+  mat.opacity = ghost ? 0.45 : 1;
+}
+
+/** Load the realistic body for a performer; the mannequin stands in until it arrives. */
+function attachAvatar(performer: Performer) {
+  Avatar.create(performer.spec.kind, performer.rig)
+    .then((avatar) => {
+      if (!performers.some((p) => p.performer === performer)) return; // cast changed meanwhile
+      performer.avatar = avatar;
+      performer.rig.group.add(avatar.root);
+      applyBody(performer);
+      performer.update(time);
+    })
+    .catch((e) => console.warn('Could not load the avatar, keeping the mannequin', e));
+}
 
 // ------------------------------------------------------------------------------------ building
 
@@ -70,7 +99,8 @@ function rebuildPerformers() {
   // players sit in a shallow arc, turned toward each other; high voices on the audience's left
   const order = plan.parts.map((p, i) => ({ p, i })).sort((a, b) => (a.p.spec.kind === b.p.spec.kind ? a.i - b.i : a.p.spec.kind === 'violin' ? -1 : 1));
   order.forEach(({ p }, slot) => {
-    const performer = new Performer(p.spec, COLORS[p.spec.kind]);
+    // solve with the avatar's own arm and hand measurements so its fingertips land on the strings
+    const performer = new Performer(p.spec, COLORS[p.spec.kind], Avatar.proportions(p.spec.kind));
     const u = n === 1 ? 0 : slot / (n - 1) - 0.5;
     performer.group.position.set(u * 1.35 * Math.max(1, n - 1), 0, -Math.abs(u) * 0.1);
     performer.group.rotation.y = -u * 0.8;
@@ -79,9 +109,12 @@ function rebuildPerformers() {
     helper.visible = $<HTMLInputElement>('show-skeleton').checked;
     stage.scene.add(helper);
     performers.push({ performer, part: p, helper });
+    applyBody(performer);
+    attachAvatar(performer);
   });
   buildViews();
   applyPalm();
+  applySimpleInstrument();
 }
 
 function rebake() {
@@ -380,6 +413,11 @@ function updatePalmMiss() {
   }
 }
 
+function applySimpleInstrument() {
+  const on = $<HTMLInputElement>('show-targets').checked;
+  performers.forEach(({ performer }) => performer.setSimpleInstrument(on));
+}
+
 function buildSliders() {
   const host = $('sliders');
   let timer = 0;
@@ -501,13 +539,18 @@ function initUI() {
     speed = Number((e.target as HTMLSelectElement).value);
     if (playing) seek(time);
   };
+  $<HTMLInputElement>('show-targets').onchange = applySimpleInstrument;
   $<HTMLInputElement>('show-skeleton').onchange = (e) => {
     const on = (e.target as HTMLInputElement).checked;
+    ghost = on;
     performers.forEach(({ helper, performer }) => {
       helper.visible = on;
-      (performer.rig.mesh.material as THREE.MeshStandardMaterial).transparent = on;
-      (performer.rig.mesh.material as THREE.MeshStandardMaterial).opacity = on ? 0.45 : 1;
+      applyBody(performer);
     });
+  };
+  $<HTMLInputElement>('show-avatar').onchange = (e) => {
+    realisticBodies = (e.target as HTMLInputElement).checked;
+    performers.forEach(({ performer }) => applyBody(performer));
   };
   $<HTMLInputElement>('sound').onchange = (e) => synth.setMuted(!(e.target as HTMLInputElement).checked);
 
@@ -518,8 +561,15 @@ function initUI() {
     if (!score) return;
     pause();
     for (const { performer, part } of performers) {
-      const data = await exportGLB(performer, score.duration);
-      download(`${part.spec.kind}-performance.glb`, data, 'model/gltf-binary');
+      // the export carries the MetaHuman-named skeleton and its mannequin mesh
+      if (performer.avatar) performer.avatar.root.visible = false;
+      performer.rig.mesh.visible = true;
+      try {
+        const data = await exportGLB(performer, score.duration);
+        download(`${part.spec.kind}-performance.glb`, data, 'model/gltf-binary');
+      } finally {
+        applyBody(performer);
+      }
     }
   };
 
@@ -594,7 +644,9 @@ function frame() {
 
 initUI();
 stage.setQuality(QUALITY[quality]);
-void loadDemo(DEMOS[0].file).then(() => requestAnimationFrame(frame));
+// the avatars are measured before the first performers are built (mannequin if they fail)
+const avatarsReady = Promise.allSettled([Avatar.preload('violin'), Avatar.preload('cello')]);
+void avatarsReady.then(() => loadDemo(DEMOS[0].file)).then(() => requestAnimationFrame(frame));
 
 // handy for poking at the app from the console
 Object.assign(window, {

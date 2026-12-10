@@ -49,6 +49,18 @@ export const LEFT_HAND: HandModel = {
   thumbLengths: [0.044, 0.033, 0.028],
 };
 
+/**
+ * The measurements the solver depends on. The defaults describe the mannequin; a realistic
+ * avatar supplies its own (see `avatar.ts`) so the solved fingertips land on its fingers.
+ */
+export interface Proportions {
+  upperArm: number;
+  forearm: number;
+  hand: HandModel;
+}
+
+export const DEFAULT_PROPORTIONS: Proportions = { upperArm: 0.315, forearm: 0.26, hand: LEFT_HAND };
+
 interface BoneDef {
   name: string;
   parent: string | null;
@@ -60,7 +72,10 @@ const norm = (v: V3): V3 => {
   return [v[0] / l, v[1] / l, v[2] / l];
 };
 
-function boneDefs(): BoneDef[] {
+function boneDefs(body: Proportions = DEFAULT_PROPORTIONS): BoneDef[] {
+  const HAND = body.hand;
+  const elbowX = 0.185 + body.upperArm;
+  const wristX = elbowX + body.forearm;
   const defs: BoneDef[] = [
     { name: 'root', parent: null, pos: [0, 0, 0] },
     { name: 'pelvis', parent: 'root', pos: [0, 0.96, 0] },
@@ -79,18 +94,18 @@ function boneDefs(): BoneDef[] {
     defs.push(
       { name: `clavicle_${side}`, parent: 'spine_05', pos: P(0.02, 1.43, 0.02) },
       { name: `upperarm_${side}`, parent: `clavicle_${side}`, pos: P(0.185, 1.43, 0) },
-      { name: `lowerarm_${side}`, parent: `upperarm_${side}`, pos: P(0.5, 1.43, 0) },
-      { name: `hand_${side}`, parent: `lowerarm_${side}`, pos: P(0.76, 1.43, 0) },
+      { name: `lowerarm_${side}`, parent: `upperarm_${side}`, pos: P(elbowX, 1.43, 0) },
+      { name: `hand_${side}`, parent: `lowerarm_${side}`, pos: P(wristX, 1.43, 0) },
       { name: `thigh_${side}`, parent: 'pelvis', pos: P(0.095, 0.92, 0) },
       { name: `calf_${side}`, parent: `thigh_${side}`, pos: P(0.095, 0.5, 0) },
       { name: `foot_${side}`, parent: `calf_${side}`, pos: P(0.095, 0.08, 0) },
       { name: `ball_${side}`, parent: `foot_${side}`, pos: P(0.095, 0.02, 0.13) },
     );
-    const hand: V3 = [0.76, 1.43, 0];
+    const hand: V3 = [wristX, 1.43, 0];
     const H = (v: V3): V3 => P(hand[0] + v[0], hand[1] + v[1], hand[2] + v[2]);
     for (const f of FINGERS) {
-      const k = LEFT_HAND.mcp[f];
-      const L = LEFT_HAND.lengths[f];
+      const k = HAND.mcp[f];
+      const L = HAND.lengths[f];
       defs.push(
         { name: `${f}_metacarpal_${side}`, parent: `hand_${side}`, pos: H([0.03, 0, k[2] * 0.6]) },
         { name: `${f}_01_${side}`, parent: `${f}_metacarpal_${side}`, pos: H(k) },
@@ -98,9 +113,9 @@ function boneDefs(): BoneDef[] {
         { name: `${f}_03_${side}`, parent: `${f}_02_${side}`, pos: H([k[0] + L[0] + L[1], k[1], k[2]]) },
       );
     }
-    const d = norm(LEFT_HAND.thumbDir);
-    const r = LEFT_HAND.thumbRoot;
-    const tl = LEFT_HAND.thumbLengths;
+    const d = norm(HAND.thumbDir);
+    const r = HAND.thumbRoot;
+    const tl = HAND.thumbLengths;
     const along = (s: number): V3 => [r[0] + d[0] * s, r[1] + d[1] * s, r[2] + d[2] * s];
     defs.push(
       { name: `thumb_01_${side}`, parent: `hand_${side}`, pos: H(along(0)) },
@@ -160,11 +175,15 @@ export class HumanRig {
   readonly mesh: THREE.SkinnedMesh;
   readonly upperArm: number;
   readonly forearm: number;
+  /** Hand measurements (left hand; the right one is its mirror image). */
+  readonly hand: HandModel;
 
-  constructor(color: THREE.ColorRepresentation) {
+  constructor(color: THREE.ColorRepresentation, body: Proportions = DEFAULT_PROPORTIONS) {
     const list: THREE.Bone[] = [];
     const index: Record<string, number> = {};
-    BONE_DEFS.forEach((d, i) => {
+    this.hand = body.hand;
+    const LEFT_HAND = body.hand;
+    boneDefs(body).forEach((d, i) => {
       const bone = new THREE.Bone();
       bone.name = d.name;
       this.bones[d.name] = bone;
