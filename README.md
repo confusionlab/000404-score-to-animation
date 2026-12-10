@@ -72,6 +72,15 @@ fingers wait over the note they play next; players breathe in the beat before an
 | Finger lift | How high idle fingers rise off the string |
 | Inertia | Weight of body, arms and fingers: lag, follow-through and settle (0 = rigid) |
 
+### Simple instrument view
+
+`Show → Simple instrument` swaps the violin, cello and bows for plain geometry (flat
+fingerboard, strings, a dot at every semitone stop, body and bow as outlines) and marks
+every point the hands have to touch, live: where each left fingertip should be (1st–4th
+finger in red, orange, green, blue; bright when pressed), the actual fingertip (white) with a
+red line to its target when pressed, the left thumb (purple), the bow's contact point on the
+string (yellow) and the bow-hold finger positions on the stick (`src/scene/targetView.ts`).
+
 ### Saving settings
 
 `Save to settings.json` writes the quality, the animation sliders and both left-palm
