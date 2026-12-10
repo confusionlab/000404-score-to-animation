@@ -1,3 +1,4 @@
+import savedSettings from '../settings.json';
 import * as THREE from 'three';
 import { StringSynth } from './audio/synth';
 import { download, exportGLB } from './export';
@@ -241,6 +242,74 @@ const palmDeg: Record<PalmKind, Record<PalmAxis, number>> = {
   cello: { wrap: 0, tilt: 0, roll: 0 },
 };
 
+// saved values become the starting point (everything above this line is declared by now)
+loadSavedSettings();
+
+// ------------------------------------------------------------------------------------ settings.json
+
+/**
+ * Tuned values live in `settings.json` at the project root. It is read here at startup and
+ * written by the Save button through the dev server (see `vite.config.ts`).
+ */
+function loadSavedSettings() {
+  const s = savedSettings as {
+    quality?: string;
+    animation?: Record<string, unknown>;
+    palm?: Record<string, Record<string, unknown>>;
+  };
+  if (s.quality && s.quality in QUALITY) quality = s.quality as QualityName;
+  for (const sl of SLIDERS) {
+    const v = s.animation?.[sl.key];
+    if (typeof v === 'number' && Number.isFinite(v)) params[sl.key] = Math.min(sl.max, Math.max(sl.min, v));
+  }
+  for (const { kind } of PALM_KINDS) {
+    for (const a of PALM_AXES) {
+      const v = s.palm?.[kind]?.[a.key];
+      if (typeof v === 'number' && Number.isFinite(v)) palmDeg[kind][a.key] = Math.min(30, Math.max(-30, Math.round(v)));
+    }
+  }
+}
+
+function currentSettings() {
+  return {
+    quality,
+    animation: Object.fromEntries(SLIDERS.map((sl) => [sl.key, +params[sl.key].toFixed(2)])),
+    palm: { violin: { ...palmDeg.violin }, cello: { ...palmDeg.cello } },
+  };
+}
+
+function initSaveButton() {
+  const btn = $<HTMLButtonElement>('save-settings');
+  const status = $('save-status');
+  if (!import.meta.env.DEV) {
+    // a built site has no server that can write into the code base
+    btn.disabled = true;
+    btn.title = 'Saving needs the dev server (npm run dev)';
+    return;
+  }
+  btn.onclick = async () => {
+    btn.disabled = true;
+    status.textContent = 'Saving…';
+    status.className = 'save-status';
+    try {
+      const res = await fetch('/__settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(currentSettings()),
+      });
+      const out = await res.json();
+      if (!res.ok || !out.ok) throw new Error(out.error || res.statusText);
+      status.textContent = 'Saved to settings.json';
+      status.className = 'save-status ok';
+    } catch (e) {
+      status.textContent = `Not saved: ${e instanceof Error ? e.message : e}`;
+      status.className = 'save-status bad';
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+
 function applyPalm() {
   performers.forEach(({ performer }) => {
     const deg = palmDeg[performer.spec.kind];
@@ -259,7 +328,8 @@ function buildPalmSliders() {
       const el = document.createElement('label');
       el.className = 'slider';
       el.title = `${label}: ${a.hint.toLowerCase()}`;
-      el.innerHTML = `<span>${a.label}</span><output>0°</output><input type="range" min="-30" max="30" step="1" value="0">`;
+      const v0 = palmDeg[kind][a.key];
+      el.innerHTML = `<span>${a.label}</span><output>${v0}°</output><input type="range" min="-30" max="30" step="1" value="${v0}">`;
       const input = el.querySelector('input')!;
       const out = el.querySelector('output')!;
       input.oninput = () => {
@@ -415,6 +485,7 @@ function initUI() {
   });
   buildSliders();
   buildPalmSliders();
+  initSaveButton();
 
   $('play').onclick = () => (playing ? pause() : void play());
   window.addEventListener('keydown', (e) => {

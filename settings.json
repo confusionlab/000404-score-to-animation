@@ -1,0 +1,24 @@
+{
+  "quality": "Standard",
+  "animation": {
+    "smoothness": 0.6,
+    "anticipation": 0.6,
+    "expressiveness": 0.8,
+    "vibrato": 0.8,
+    "bowAmount": 1,
+    "fingerLift": 0.8,
+    "inertia": 0.8
+  },
+  "palm": {
+    "violin": {
+      "wrap": 0,
+      "tilt": 0,
+      "roll": 0
+    },
+    "cello": {
+      "wrap": 0,
+      "tilt": 0,
+      "roll": 0
+    }
+  }
+}

@@ -71,6 +71,14 @@ fingers wait over the note they play next; players breathe in the beat before an
 | Finger lift | How high idle fingers rise off the string |
 | Inertia | Weight of body, arms and fingers: lag, follow-through and settle (0 = rigid) |
 
+### Saving settings
+
+`Save to settings.json` writes the quality, the animation sliders and both left-palm
+rotations into `settings.json` at the project root, through a small endpoint on the Vite
+dev server (`vite.config.ts`). The app imports that file at startup, so saved values are
+the defaults for everyone who runs the code and can be committed like any other change.
+Saving only works under `npm run dev`; in a built site the button is disabled.
+
 ### Secondary motion
 
 Between the control curves and the solver, every loose degree of freedom is a damped
