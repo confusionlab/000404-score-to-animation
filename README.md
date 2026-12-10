@@ -74,7 +74,7 @@ fingers wait over the note they play next; players breathe in the beat before an
 
 ### Simple instrument view
 
-`Show → Simple instrument` swaps the violin, cello and bows for plain geometry (flat
+`Show → Simple instrument` (on by default) swaps the violin, cello and bows for plain geometry (flat
 fingerboard, strings, a dot at every semitone stop, body and bow as outlines) and marks
 every point the hands have to touch, live: where each left fingertip should be (1st–4th
 finger in red, orange, green, blue; bright when pressed), the actual fingertip (white) with a
@@ -108,7 +108,7 @@ The performers are realistic humans built from free, open assets: the
 (all CC0), generated and fitted with [MPFB 2](https://extensions.blender.org/add-ons/mpfb/)
 in Blender. Each has a 5-bone spine, metacarpals, three joints per finger, a jointed thumb
 and twist bones in the forearm, and the body is subdivided once so the fingers and knuckles
-stay smooth in the close-up hand views. `Show → Realistic body` switches back to the mannequin.
+stay smooth in the close-up hand views. The mannequin is shown by default; tick `Show → Realistic body` to see them.
 
 The solver still works on the MetaHuman-named skeleton, but with the avatar's own arm and hand
 measurements (read from the avatar at load), so the fingertips it puts on the strings are the

@@ -54,7 +54,7 @@ let timeStart = 0;
 let audioClock = false;
 
 const COLORS = { violin: 0xb9c4d6, cello: 0xd6c4b0 };
-let realisticBodies = true;
+let realisticBodies = false;
 let ghost = false;
 
 /** Show either the realistic avatar or the mannequin the solver works on. */
