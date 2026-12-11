@@ -96,9 +96,17 @@ finger misses, and the slide never moves faster than 0.6 m/s. Fingers merely hel
 the playing finger pull only lightly and lift off the string if the hand can no longer keep
 them down, as a player would.
 
+Fingers are solid and their knuckles move like real ones. Each finger's knuckle swings
+sideways at most ±20° when straight, closing to about ±4° as it bends (a bent knuckle locks
+sideways). The hand placement also weighs how far neighbouring fingers press into each
+other, using their tapered thickness (about 17 mm across at the base, 14 mm at the tip):
+fingers may touch and squash by about 2 mm, as they do at a half step, but the hand slides
+to keep them from passing through each other, and prefers fingers that come down side by
+side rather than swung sideways.
+
 The readout under each palm shows the fingertip miss and how far the hand moved, and flags
 what a real hand could not do, which the solver does not prevent: knuckles inside the neck,
-and a wrist bent past a typical human range (80° flexion, 70° extension, 20° toward the
+fingers passing into each other by more than about 4 mm, and a wrist bent past a typical human range (80° flexion, 70° extension, 20° toward the
 thumb, 35° toward the little finger).
 
 ### Simple instrument view

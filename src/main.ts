@@ -494,6 +494,7 @@ function updatePalmMiss() {
     let worst = 0;
     let moved = 0;
     let neck = 0;
+    let overlap = 0;
     const wrist: string[] = [];
     for (const { performer } of players) {
       const d = performer.debug;
@@ -504,6 +505,7 @@ function updatePalmMiss() {
       worst = Math.max(worst, v.v);
       moved = Math.max(moved, d.palmShift * 1000);
       neck = Math.max(neck, d.palmInNeck * 1000);
+      overlap = Math.max(overlap, d.fingerOverlap * 1000);
       if (d.wristFlex > WRIST_RANGE.flex) wrist.push(`flexed ${Math.round(d.wristFlex)}°`);
       if (-d.wristFlex > WRIST_RANGE.ext) wrist.push(`extended ${Math.round(-d.wristFlex)}°`);
       if (d.wristDev > WRIST_RANGE.radial) wrist.push(`bent to the thumb ${Math.round(d.wristDev)}°`);
@@ -520,6 +522,8 @@ function updatePalmMiss() {
     let html = `Fingertip miss <b class="${cls}">${worst.toFixed(1)} mm</b> · hand moved ${moved.toFixed(0)} mm`;
     // things a real hand could not do, which the solver does not prevent
     if (neck > 3) html += `<br><b class="bad">Not humanly possible:</b> knuckles ${neck.toFixed(0)} mm inside the neck`;
+    // neighbouring fingers may touch and squash a little (about 2 mm), not pass through
+    if (overlap > 4) html += `<br><b class="bad">Not humanly possible:</b> fingers pass ${overlap.toFixed(0)} mm into each other`;
     if (wrist.length) html += `<br><b class="bad">Not humanly possible:</b> wrist ${wrist.join(', ')}`;
     el.innerHTML = html;
   }

@@ -13,7 +13,7 @@ import {
 import { buildBow, buildInstrument } from '../scene/instrumentMesh';
 import { emptyTargets, TargetView } from '../scene/targetView';
 import type { Avatar } from './avatar';
-import { FINGER_OPTS, THUMB_OPTS, lastDigit, quatFromXY, solveDigit, solveTwoBone } from './ik';
+import { FINGER_OPTS, THUMB_OPTS, lastDigit, quatFromXY, segmentDistance, solveDigit, solveTwoBone } from './ik';
 import { DEFAULT_PROPORTIONS, FINGERS, HumanRig, LEFT_HAND, type Proportions } from './skeleton';
 
 const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
@@ -220,6 +220,18 @@ const PALM_CHANGE_COST = 0.03;
 const PALM_MAX_SPEED = 0.6;
 /** Look for a different hand placement only when a pressed finger still misses by this much (m). */
 const PALM_RETRY_MISS = 0.002;
+/**
+ * Finger thickness (radius, m) per phalanx — base, middle, tip — index → little finger, for
+ * finger-to-finger clearance. Fingers taper like the mannequin's (and real ones): about 17 mm
+ * across at the base, 14 mm at the tip.
+ */
+const FINGER_RADIUS = [0.0086, 0.0086, 0.0086, 0.0074].map((r) => [r * 0.975, r * 0.915, r * 0.84]);
+/** Neighbouring fingers may press into each other this far (soft tissue) before it counts. */
+const FINGER_SQUISH = 0.002;
+/** Overlap beyond the squish costs this much against a fingertip miss of the same size … */
+const FINGER_OVERLAP_COST = 0.5;
+/** … and a finger swung sideways costs this much per radian² (prefers fingers side by side). */
+const FINGER_SPREAD_COST = 3e-5;
 
 export const PALM_AXES = ['wrap', 'tilt', 'roll'] as const;
 export type PalmAxis = (typeof PALM_AXES)[number];
@@ -263,6 +275,8 @@ export class Performer {
      */
     wristFlex: 0,
     wristDev: 0,
+    /** Worst amount (m) two neighbouring fingers pass into each other (0 = clear). */
+    fingerOverlap: 0,
   };
   /**
    * How the left palm turns with the hand's position (radians, on top of the posture).
@@ -813,6 +827,7 @@ export class Performer {
           total += 0.5 * (d.palmShift * 100) ** 2; // per cm slid
           total += 2 * (d.pressedMiss * 1000) ** 2; // per mm missed
           total += (d.palmInNeck * 1000) ** 2;
+          total += (Math.max(0, d.fingerOverlap - FINGER_SQUISH) * 1000) ** 2; // per mm of fingers passing through each other
           total += 50 * Math.max(0, d.reachLeft - 0.97) ** 2;
         }
       }
@@ -886,9 +901,11 @@ export class Performer {
     let weight = 0;
     for (let i = 0; i < 4; i++) {
       const w = this.reachWeight(i);
-      if (w < 0.0005) continue;
       this.toHand(this.t1.copy(this.targets.finger[i]), this.qi, this.oi);
       this.solveFinger(i, this.t1);
+      this.keepChain(i);
+      cost += FINGER_SPREAD_COST * lastDigit.spread ** 2;
+      if (w < 0.0005) continue;
       this.resid.subVectors(this.t1, lastDigit.tip).applyQuaternion(qH);
       const m2 = this.resid.lengthSq();
       cost += w * m2;
@@ -899,7 +916,56 @@ export class Performer {
       }
     }
     if (weight > 0) dir.multiplyScalar(1 / weight);
+    // fingers are solid: neighbours may touch but not pass through each other
+    const ov = this.fingerOverlaps();
+    this.palmOverlap = ov.worst;
+    cost += FINGER_OVERLAP_COST * ov.penalty;
     return cost;
+  }
+
+  private palmOverlap = 0;
+  private grad = V();
+  private probe = V();
+
+  /**
+   * Which way to slide the hand to lower the whole cost (misses, finger overlap, sideways
+   * swing), by finite differences. The fingers' shortfall alone only knows about misses.
+   */
+  private costGradient(wrist: THREE.Vector3, shift: THREE.Vector3, qH: THREE.Quaternion, base: number, memory: boolean, out: THREE.Vector3) {
+    const h = 0.001;
+    for (let k = 0; k < 3; k++) {
+      this.probe.copy(shift);
+      this.probe.setComponent(k, this.probe.getComponent(k) + h);
+      out.setComponent(k, (this.reachCost(wrist, this.probe, qH, this.trialDir, memory) - base) / h);
+    }
+    return out;
+  }
+
+  /** Each left finger's knuckle, joints and tip from its last solve, in the hand frame. */
+  private chain = [0, 1, 2, 3].map(() => [V(), V(), V(), V()]);
+
+  private keepChain(i: number) {
+    for (let j = 0; j < 4; j++) this.chain[i][j].copy(lastDigit.joints[j]);
+  }
+
+  /** How far neighbouring fingers pass into each other (m): the worst pair, and the penalty past the squish. */
+  private fingerOverlaps(): { worst: number; penalty: number } {
+    let worst = 0;
+    let penalty = 0;
+    for (let a = 0; a < 3; a++) {
+      const A = this.chain[a];
+      const B = this.chain[a + 1];
+      let overlap = -Infinity;
+      for (let i = 0; i < 3; i++)
+        for (let j = 0; j < 3; j++) {
+          const gap = segmentDistance(A[i], A[i + 1], B[j], B[j + 1]);
+          overlap = Math.max(overlap, FINGER_RADIUS[a][i] + FINGER_RADIUS[a + 1][j] - gap);
+        }
+      worst = Math.max(worst, overlap);
+      const beyond = overlap - FINGER_SQUISH;
+      if (beyond > 0) penalty += beyond * beyond;
+    }
+    return { worst: Math.max(0, worst), penalty };
   }
 
   private wristL = V();
@@ -935,14 +1001,6 @@ export class Performer {
   }
   private trialDir = V();
 
-  /**
-   * Slide the hand, keeping its angle, until the pressed fingertips reach their notes —
-   * what a player's hand does when the wrist angle changes. Moving the hand moves every
-   * fingertip target by the same amount, so the fingers that fall short say which way to
-   * go; each move is only kept if it lowers the total shortfall (else it is halved), so the
-   * hand never oscillates between fingers and never ends up worse than where it started.
-   * Returns the distance moved; `wrist` is updated in place.
-   */
   private fingerUp = [0, 0, 0, 0];
   private fingerDown = [0, 0, 0, 0];
 
@@ -985,24 +1043,38 @@ export class Performer {
     const dir = this.step;
     let cost = this.reachCost(wrist, shift, qH, dir, memory);
     let worst = this.palmWorst;
-    for (let pass = 0; pass < 12 && dir.lengthSq() > 1e-10; pass++) {
-      let improved = false;
-      for (let a = 1; a >= 1 / 16; a /= 2) {
-        this.trial.copy(shift).addScaledVector(dir, a);
+    let overlap = this.palmOverlap;
+    const tryMove = (d: THREE.Vector3, scales: number[]) => {
+      for (const a of scales) {
+        this.trial.copy(shift).addScaledVector(d, a);
         if (this.trial.length() > PALM_MAX_SHIFT) this.trial.setLength(PALM_MAX_SHIFT);
         const c = this.reachCost(wrist, this.trial, qH, this.trialDir, memory);
         if (c < cost) {
           cost = c;
           worst = this.palmWorst;
+          overlap = this.palmOverlap;
           shift.copy(this.trial);
           dir.copy(this.trialDir);
-          improved = true;
-          break;
+          return true;
         }
       }
-      if (!improved) break;
+      return false;
+    };
+    for (let pass = 0; pass < 12; pass++) {
+      // 1) bring short fingers in; 2) otherwise slide downhill on the whole cost, which is
+      // what separates fingers that cross
+      let moved = dir.lengthSq() > 1e-10 && tryMove(dir, [1, 0.5, 0.25, 0.125, 0.0625]);
+      if (!moved && (overlap > FINGER_SQUISH || pass === 0)) {
+        const g = this.costGradient(wrist, shift, qH, cost, memory, this.grad);
+        if (g.lengthSq() > 0) {
+          g.normalize().negate();
+          moved = tryMove(g, [0.008, 0.004, 0.002, 0.001]);
+        }
+      }
+      if (!moved) break;
     }
     this.palmWorst = worst;
+    this.palmOverlap = overlap;
     return cost;
   }
 
@@ -1021,7 +1093,7 @@ export class Performer {
     if (!(dt >= 0 && dt < 0.25)) this.palmPrev.set(0, 0, 0); // after a seek: start fresh
     const shift = this.shift.copy(this.palmPrev);
     this.descend(wrist, qH, shift);
-    if (this.palmWorst > PALM_RETRY_MISS ** 2) {
+    if (this.palmWorst > PALM_RETRY_MISS ** 2 || this.palmOverlap > FINGER_SQUISH + 0.002) {
       // a finger still misses: judge the alternatives on accuracy alone (the speed limit below
       // keeps the hand continuous), and only switch for a clear gain so it doesn't dither
       let cost = this.reachCost(wrist, shift, qH, this.trialDir, false);
@@ -1133,11 +1205,13 @@ export class Performer {
       const press = this.targets.press[i];
       this.toHand(this.t1.copy(this.targets.finger[i]), this.qi, this.oi);
       this.debug.fingerError[i] = this.solveFinger(i, this.t1);
+      this.keepChain(i);
       if (press > 0.98) this.debug.pressedMiss = Math.max(this.debug.pressedMiss, this.debug.fingerError[i]);
       this.debug.fingerBend[i] = lastDigit.bend;
       this.debug.fingerFlex[i] = lastDigit.flex;
     });
     this.debug.palmInNeck = this.palmInsideNeck(qH);
+    this.debug.fingerOverlap = this.fingerOverlaps().worst;
 
     // thumb: beside the neck on the violin, behind it on the cello
     const ty = spec.scale - stopDistance(spec, c.lhBase + (spec.kind === 'cello' ? 1 : 0.3)) + vib * 0.5;
