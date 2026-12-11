@@ -78,7 +78,7 @@ export const FINGER_OPTS: DigitOptions = { coupling: 0.7, maxSpread: 0.5, minFle
 export const THUMB_OPTS: DigitOptions = { coupling: 0.8, maxSpread: 3, minFlex: -2, maxFlex: 2, maxBend: 1.3 };
 
 /** Joint angles of the most recent `solveDigit` call (knuckle flexion and middle-joint bend). */
-export const lastDigit = { bend: 0, flex: 0 };
+export const lastDigit = { bend: 0, flex: 0, tip: new THREE.Vector3() };
 
 const _v = new THREE.Vector3();
 const _k = new THREE.Vector3();
@@ -179,5 +179,6 @@ export function solveDigit(
   bones[2].quaternion.copy(_qi.copy(_q2).invert()).multiply(_q3);
 
   _r.copy(root).addScaledVector(_e1, a).addScaledVector(_e2, b).addScaledVector(_e3, c);
+  lastDigit.tip.copy(_r);
   return _r.distanceTo(target);
 }

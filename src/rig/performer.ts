@@ -207,6 +207,20 @@ const PUSH = {
   shiftToWrap: 1.5,
 };
 
+/** The left hand may slide at most this far (m) from its posture to reach the notes … */
+const PALM_MAX_SHIFT = 0.15;
+/** A comfortably curved finger: knuckle flexion and middle-joint bend (radians). */
+const COMFORT_FLEX = 0.55;
+const COMFORT_BEND = 0.9;
+/** … and moving 1 cm costs as much as a 1 mm fingertip miss, so it only moves for a reason. */
+const PALM_MOVE_COST = 0.01;
+/** Changing the slide from one frame to the next costs more, so the hand moves continuously … */
+const PALM_CHANGE_COST = 0.03;
+/** … and never faster than a hand can (m/s, on top of the planned shifts). */
+const PALM_MAX_SPEED = 0.6;
+/** Look for a different hand placement only when a pressed finger still misses by this much (m). */
+const PALM_RETRY_MISS = 0.002;
+
 const SIM_STEP = 1 / 240;
 const SIM_WARMUP = 1.5;
 const HOVER_SCALE = [1, 1, 1.15, 1.4];
@@ -231,12 +245,27 @@ export class Performer {
     reachRight: 0, reachLeft: 0, fingerError: [0, 0, 0, 0], fingerBend: [0, 0, 0, 0], fingerFlex: [0, 0, 0, 0], bowFingerError: 0,
     /** Worst distance (m) between a pressed fingertip and its note in the last solve. */
     pressedMiss: 0,
+    /** How far (m) the left hand slid from its posture position to bring the fingers onto their notes. */
+    palmShift: 0,
+    /** How deep (m) the palm/knuckles sit inside the neck (0 = clear). The solver does not prevent this. */
+    palmInNeck: 0,
+    /**
+     * Left wrist bend relative to the forearm, degrees: + flexion (toward the palm) / − extension,
+     * + radial (toward the thumb) / − ulnar deviation. The solver does not limit these.
+     */
+    wristFlex: 0,
+    wristDev: 0,
   };
   /**
    * Extra rotation of the left palm on top of the posture (radians), for experimenting:
    * wrap = around the neck, tilt = toward the scroll, roll = about the knuckle line.
    */
   readonly palmOffset = { wrap: 0, tilt: 0, roll: 0 };
+  /**
+   * Let the left hand slide (keeping its angle) so pressed fingers reach their notes,
+   * the way a player's hand shifts when the wrist angle changes.
+   */
+  palmAdapt = true;
   /** What each hand is aiming at this frame (instrument frame), for the simple instrument view. */
   readonly targets = emptyTargets();
   private targetView: TargetView | null = null;
@@ -532,6 +561,7 @@ export class Performer {
   update(t: number) {
     const c = this.controls ? this.controls.sample(t, this.sample) : this.sample;
     this.simulate(t);
+    this.simClock = t;
     const L = this.loose;
     const p = this.posture;
     const spec = this.spec;
@@ -713,6 +743,220 @@ export class Performer {
   }
 
   /** Left hand: a hand frame placed on the neck by position and string, fingers on their notes. */
+  private solveFinger(i: number, targetInHand: THREE.Vector3): number {
+    const f = FINGERS[i];
+    const b = this.rig.bones;
+    const mcp = this.rig.hand.mcp[f];
+    this.root.set(mcp[0], mcp[1], mcp[2]);
+    this.restDir.set(1, 0, 0);
+    this.curl.set(0, -1, 0);
+    return solveDigit(this.root, targetInHand, this.rig.hand.lengths[f], this.restDir, this.curl, FINGER_OPTS, [b[`${f}_01_l`], b[`${f}_02_l`], b[`${f}_03_l`]]);
+  }
+
+  private shift = V();
+  private step = V();
+  private resid = V();
+
+  /**
+   * Total shortfall of the pressed fingers with the hand moved by `shift`:
+   * Σ pressure²·miss² plus a small cost for moving at all (so the hand stays put when it
+   * has nothing to gain). Also returns, in `dir`, the pressure-weighted average shortfall
+   * of the fingers that miss: the direction that would bring them in.
+   */
+  private reachCost(wrist: THREE.Vector3, shift: THREE.Vector3, qH: THREE.Quaternion, dir: THREE.Vector3, memory = true): number {
+    this.handPos.copy(wrist).add(shift);
+    dir.set(0, 0, 0);
+    this.palmWorst = 0;
+    let cost = PALM_MOVE_COST * shift.lengthSq() + (memory ? PALM_CHANGE_COST * shift.distanceToSquared(this.palmPrev) : 0);
+    let weight = 0;
+    for (let i = 0; i < 4; i++) {
+      const w = this.reachWeight(i);
+      if (w < 0.0005) continue;
+      this.toHand(this.t1.copy(this.targets.finger[i]), this.qi, this.oi);
+      this.solveFinger(i, this.t1);
+      this.resid.subVectors(this.t1, lastDigit.tip).applyQuaternion(qH);
+      const m2 = this.resid.lengthSq();
+      cost += w * m2;
+      if (w > 0.9) this.palmWorst = Math.max(this.palmWorst, m2);
+      if (m2 > 1e-8) {
+        dir.addScaledVector(this.resid, w);
+        weight += w;
+      }
+    }
+    if (weight > 0) dir.multiplyScalar(1 / weight);
+    return cost;
+  }
+
+  private wristL = V();
+  private trial = V();
+  private comfort = V();
+
+  /** Hand shift (performer space) that puts each pressed note under a comfortably curved finger. */
+  private comfortShift(wrist: THREE.Vector3, qH: THREE.Quaternion, out: THREE.Vector3): THREE.Vector3 {
+    out.set(0, 0, 0);
+    let weight = 0;
+    this.handPos.copy(wrist);
+    FINGERS.forEach((f, i) => {
+      const w = this.reachWeight(i);
+      if (w < 0.0005) return;
+      // fingertip of a relaxed curl, in the hand frame (fingers along +X, curling toward −Y)
+      const [a, b, c] = this.rig.hand.lengths[f];
+      const mcp = this.rig.hand.mcp[f];
+      const t1 = COMFORT_FLEX;
+      const t2 = t1 + COMFORT_BEND;
+      const t3 = t1 + COMFORT_BEND * (1 + FINGER_OPTS.coupling);
+      this.comfort.set(
+        mcp[0] + a * Math.cos(t1) + b * Math.cos(t2) + c * Math.cos(t3),
+        mcp[1] - a * Math.sin(t1) - b * Math.sin(t2) - c * Math.sin(t3),
+        mcp[2],
+      );
+      this.toHand(this.t1.copy(this.targets.finger[i]), this.qi, this.oi);
+      out.addScaledVector(this.t1.sub(this.comfort).applyQuaternion(qH), w);
+      weight += w;
+    });
+    if (weight > 0) out.multiplyScalar(1 / weight);
+    if (out.length() > PALM_MAX_SHIFT) out.setLength(PALM_MAX_SHIFT);
+    return out;
+  }
+  private trialDir = V();
+
+  /**
+   * Slide the hand, keeping its angle, until the pressed fingertips reach their notes —
+   * what a player's hand does when the wrist angle changes. Moving the hand moves every
+   * fingertip target by the same amount, so the fingers that fall short say which way to
+   * go; each move is only kept if it lowers the total shortfall (else it is halved), so the
+   * hand never oscillates between fingers and never ends up worse than where it started.
+   * Returns the distance moved; `wrist` is updated in place.
+   */
+  private fingerUp = [0, 0, 0, 0];
+  private fingerDown = [0, 0, 0, 0];
+
+  /**
+   * How much a finger pulls the hand. The playing finger (fully down) decides; fingers merely
+   * held down behind it pull only lightly, since a player would rather lift them than bend
+   * the hand out of shape for a finger that does not sound.
+   */
+  private reachWeight(i: number): number {
+    const p = this.targets.press[i];
+    return p > 0.95 ? p * p : 0.05 * p * p;
+  }
+
+  /** Held-down fingers the hand can no longer keep on the string lift off (smoothly). */
+  private liftUnreachable(wrist: THREE.Vector3) {
+    this.handPos.copy(wrist);
+    for (let i = 0; i < 4; i++) {
+      const press = this.targets.press[i];
+      if (press < 0.05 || press > 0.95) continue;
+      this.toHand(this.t1.copy(this.targets.finger[i]), this.qi, this.oi);
+      const miss = this.solveFinger(i, this.t1);
+      const lift = Math.min(1, Math.max(0, (miss - 0.002) / 0.006));
+      if (lift <= 0) continue;
+      const p = press * (1 - lift);
+      this.targets.press[i] = p;
+      this.targets.finger[i].z = lerp(this.fingerUp[i], this.fingerDown[i], p);
+    }
+  }
+
+  /** Score time of the current update. */
+  private simClock = 0;
+  private palmPrev = V();
+  private palmPrevT = NaN;
+  private palmWorst = 0;
+  private best = V();
+  private start = V();
+
+  /** Guarded descent from `shift` (updated in place); returns the final cost, worst miss in `palmWorst`. */
+  private descend(wrist: THREE.Vector3, qH: THREE.Quaternion, shift: THREE.Vector3, memory = true): number {
+    const dir = this.step;
+    let cost = this.reachCost(wrist, shift, qH, dir, memory);
+    let worst = this.palmWorst;
+    for (let pass = 0; pass < 12 && dir.lengthSq() > 1e-10; pass++) {
+      let improved = false;
+      for (let a = 1; a >= 1 / 16; a /= 2) {
+        this.trial.copy(shift).addScaledVector(dir, a);
+        if (this.trial.length() > PALM_MAX_SHIFT) this.trial.setLength(PALM_MAX_SHIFT);
+        const c = this.reachCost(wrist, this.trial, qH, this.trialDir, memory);
+        if (c < cost) {
+          cost = c;
+          worst = this.palmWorst;
+          shift.copy(this.trial);
+          dir.copy(this.trialDir);
+          improved = true;
+          break;
+        }
+      }
+      if (!improved) break;
+    }
+    this.palmWorst = worst;
+    return cost;
+  }
+
+  /**
+   * Slide the hand, keeping its angle, until the pressed fingertips reach their notes —
+   * what a player's hand does when the wrist angle changes. Moving the hand moves every
+   * fingertip target by the same amount, so the fingers that fall short say which way to go;
+   * each move is only kept if it lowers the total shortfall, so the hand never oscillates
+   * between fingers. The search starts from last frame's placement (the hand has memory and
+   * moves continuously); only if a finger still misses does it also try staying at the
+   * posture and a placement where every note sits under a comfortably curved finger.
+   * Returns the distance moved; `wrist` is updated in place.
+   */
+  private adaptPalm(wrist: THREE.Vector3, qH: THREE.Quaternion, t: number): number {
+    const dt = t - this.palmPrevT;
+    if (!(dt >= 0 && dt < 0.25)) this.palmPrev.set(0, 0, 0); // after a seek: start fresh
+    const shift = this.shift.copy(this.palmPrev);
+    this.descend(wrist, qH, shift);
+    if (this.palmWorst > PALM_RETRY_MISS ** 2) {
+      // a finger still misses: judge the alternatives on accuracy alone (the speed limit below
+      // keeps the hand continuous), and only switch for a clear gain so it doesn't dither
+      let cost = this.reachCost(wrist, shift, qH, this.trialDir, false);
+      for (const pick of [0, 1]) {
+        if (pick === 0) this.start.set(0, 0, 0);
+        else this.comfortShift(wrist, qH, this.start);
+        const c = this.descend(wrist, qH, this.start, false);
+        if (c < cost * 0.7 - 1e-6) {
+          cost = c;
+          shift.copy(this.start);
+        }
+      }
+    }
+    // a hand has mass: limit how fast the slide itself can change
+    if (dt > 0 && dt < 0.25) {
+      const maxStep = PALM_MAX_SPEED * dt;
+      this.best.subVectors(shift, this.palmPrev);
+      if (this.best.length() > maxStep) shift.copy(this.palmPrev).add(this.best.setLength(maxStep));
+    }
+    this.palmPrev.copy(shift);
+    this.palmPrevT = t;
+    wrist.add(shift);
+    return shift.length();
+  }
+
+  /** How far the knuckles or palm have sunk into the neck/fingerboard block (0 if clear). */
+  private palmInsideNeck(qH: THREE.Quaternion): number {
+    const spec = this.spec;
+    const k = spec.body.scaleW;
+    const neckDepth = 0.02 * k;
+    const top = spec.body.bottom + spec.body.length;
+    const h = this.rig.hand;
+    let worst = 0;
+    const pts: [number, number, number][] = [...FINGERS.map((f) => h.mcp[f]), [h.mcp.middle[0] * 0.55, -0.012, 0]];
+    for (const q of pts) {
+      // hand frame → instrument frame
+      const v = this.t2.set(q[0], q[1], q[2]).applyQuaternion(qH).add(this.wrist).sub(this.oi);
+      v.applyQuaternion(this.q3.copy(this.qi).invert());
+      if (v.y < top || v.y > spec.scale + 0.01) continue;
+      const halfW = fingerboardWidth(spec, v.y) / 2;
+      const zTop = fingerboardCentreZ(spec, v.y);
+      const zBot = zTop - spec.fingerboardThickness - neckDepth;
+      // a knuckle is a ~1 cm thick joint: count it as inside once its centre is that close
+      const r = 0.008;
+      const depth = Math.min(halfW + r - Math.abs(v.x), zTop + r - v.z, v.z - (zBot - r));
+      if (depth > worst) worst = depth;
+    }
+    return worst;
+  }
+
   private solveLeftArm(c: ControlSample) {
     const p = this.posture;
     const spec = this.spec;
@@ -736,33 +980,44 @@ export class Performer {
     const kz = fingerboardCentreZ(spec, y) + lerp(p.knuckleUpHigh, p.knuckleUpLow, low);
     const knuckle = this.tgt.set(kx, y, kz).applyQuaternion(this.qi).add(this.oi);
     const k = this.rig.hand.mcp.index;
-    const wristTarget = this.handPos.set(k[0], k[1], k[2]).applyQuaternion(qH).negate().add(knuckle);
+    // its own vector: `handPos` is scratch for the finger solves below
+    const wristTarget = this.wristL.set(k[0], k[1], k[2]).applyQuaternion(qH).negate().add(knuckle);
 
-    this.debug.reachLeft = this.solveArm('l', wristTarget, qH, L.swivelL);
-
-    this.handPos.copy(this.wrist);
-    this.qInv.copy(qH).invert();
+    // where every left fingertip has to be (instrument frame)
     const hoverBase = 0.005 + 0.011 * this.fingerLift;
-    this.debug.pressedMiss = 0;
-    FINGERS.forEach((f, i) => {
+    FINGERS.forEach((_, i) => {
       const press = L.press[i];
       const yf = L.along[i];
       const sp = stringPoint(spec, L.string[i], yf, this.sp);
       const down = fingerboardZ(spec, sp.x, yf) + spec.stringRadius * 2 + TIP_RADIUS;
       const up = sp.z + TIP_RADIUS + hoverBase * HOVER_SCALE[i];
-      this.t1.set(sp.x, yf, lerp(up, down, press));
-      this.targets.finger[i].copy(this.t1);
+      this.targets.finger[i].set(sp.x, yf, lerp(up, down, press));
       this.targets.press[i] = press;
-      this.toHand(this.t1, this.qi, this.oi);
-      const mcp = this.rig.hand.mcp[f];
-      this.root.set(mcp[0], mcp[1], mcp[2]);
-      this.restDir.set(1, 0, 0);
-      this.curl.set(0, -1, 0);
-      this.debug.fingerError[i] = solveDigit(this.root, this.t1, this.rig.hand.lengths[f], this.restDir, this.curl, FINGER_OPTS, [b[`${f}_01_l`], b[`${f}_02_l`], b[`${f}_03_l`]]);
+      this.fingerUp[i] = up;
+      this.fingerDown[i] = down;
+    });
+
+    this.qInv.copy(qH).invert();
+    this.debug.palmShift = this.palmAdapt ? this.adaptPalm(wristTarget, qH, this.simClock) : 0;
+    if (this.palmAdapt) this.liftUnreachable(wristTarget);
+
+    this.debug.reachLeft = this.solveArm('l', wristTarget, qH, L.swivelL);
+    // the hand bone's rotation is relative to the forearm: read the wrist bend off its finger axis
+    const fx = this.t2.set(1, 0, 0).applyQuaternion(b.hand_l.quaternion);
+    this.debug.wristFlex = (Math.atan2(-fx.y, fx.x) * 180) / Math.PI;
+    this.debug.wristDev = (Math.atan2(fx.z, Math.hypot(fx.x, fx.y)) * 180) / Math.PI;
+
+    this.handPos.copy(this.wrist);
+    this.debug.pressedMiss = 0;
+    FINGERS.forEach((f, i) => {
+      const press = this.targets.press[i];
+      this.toHand(this.t1.copy(this.targets.finger[i]), this.qi, this.oi);
+      this.debug.fingerError[i] = this.solveFinger(i, this.t1);
       if (press > 0.98) this.debug.pressedMiss = Math.max(this.debug.pressedMiss, this.debug.fingerError[i]);
       this.debug.fingerBend[i] = lastDigit.bend;
       this.debug.fingerFlex[i] = lastDigit.flex;
     });
+    this.debug.palmInNeck = this.palmInsideNeck(qH);
 
     // thumb: beside the neck on the violin, behind it on the cello
     const ty = spec.scale - stopDistance(spec, c.lhBase + (spec.kind === 'cello' ? 1 : 0.3)) + vib * 0.5;

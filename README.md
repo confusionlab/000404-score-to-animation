@@ -72,6 +72,22 @@ fingers wait over the note they play next; players breathe in the beat before an
 | Finger lift | How high idle fingers rise off the string |
 | Inertia | Weight of body, arms and fingers: lag, follow-through and settle (0 = rigid) |
 
+### Left palm and reaching the notes
+
+`Left palm` rotates each player's left palm (wrap around the neck, tilt toward the scroll,
+roll about the knuckles, ±60°). With `Hand slides to reach the notes` on, the palm keeps that
+angle but the hand slides along, across and toward the neck until the playing finger reaches
+its note, the way a player's hand moves when the wrist angle changes. The fingers that fall
+short say which way to go; a move is only kept if it reduces the total shortfall, the hand
+keeps last frame's placement unless a finger misses, and the slide never moves faster than
+0.6 m/s. Fingers merely held down behind the playing finger pull only lightly and lift off
+the string if the hand can no longer keep them down, as a player would.
+
+The readout under each palm shows the fingertip miss and how far the hand moved, and flags
+what a real hand could not do, which the solver does not prevent: knuckles inside the neck,
+and a wrist bent past a typical human range (80° flexion, 70° extension, 20° toward the
+thumb, 35° toward the little finger).
+
 ### Simple instrument view
 
 `Show → Simple instrument` (on by default) swaps the violin, cello and bows for plain geometry (flat

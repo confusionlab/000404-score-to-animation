@@ -272,6 +272,8 @@ const PALM_KINDS: { kind: PalmKind; label: string }[] = [
 /** Palm rotation per instrument, in degrees. */
 /** Palm sliders go well past what a hand can do, on purpose: they are for testing limits. */
 const PALM_LIMIT = 60;
+/** Let the hand slide (keeping its angle) so pressed fingers reach their notes. */
+let palmSlide = true;
 const palmDeg: Record<PalmKind, Record<PalmAxis, number>> = {
   violin: { wrap: 0, tilt: 0, roll: 0 },
   cello: { wrap: 0, tilt: 0, roll: 0 },
@@ -287,11 +289,12 @@ loadSavedSettings();
  * written by the Save button through the dev server (see `vite.config.ts`).
  */
 function loadSavedSettings() {
-  const s = savedSettings as {
+  const s = savedSettings as unknown as {
     quality?: string;
     animation?: Record<string, unknown>;
-    palm?: Record<string, Record<string, unknown>>;
+    palm?: Record<string, unknown>;
   };
+  if (typeof s.palm?.slide === 'boolean') palmSlide = s.palm.slide;
   if (s.quality && s.quality in QUALITY) quality = s.quality as QualityName;
   for (const sl of SLIDERS) {
     const v = s.animation?.[sl.key];
@@ -299,7 +302,7 @@ function loadSavedSettings() {
   }
   for (const { kind } of PALM_KINDS) {
     for (const a of PALM_AXES) {
-      const v = s.palm?.[kind]?.[a.key];
+      const v = (s.palm?.[kind] as Record<string, unknown> | undefined)?.[a.key];
       if (typeof v === 'number' && Number.isFinite(v)) palmDeg[kind][a.key] = Math.min(PALM_LIMIT, Math.max(-PALM_LIMIT, Math.round(v)));
     }
   }
@@ -309,7 +312,7 @@ function currentSettings() {
   return {
     quality,
     animation: Object.fromEntries(SLIDERS.map((sl) => [sl.key, +params[sl.key].toFixed(2)])),
-    palm: { violin: { ...palmDeg.violin }, cello: { ...palmDeg.cello } },
+    palm: { slide: palmSlide, violin: { ...palmDeg.violin }, cello: { ...palmDeg.cello } },
   };
 }
 
@@ -349,10 +352,17 @@ function applyPalm() {
   performers.forEach(({ performer }) => {
     const deg = palmDeg[performer.spec.kind];
     for (const a of PALM_AXES) performer.palmOffset[a.key] = (deg[a.key] * Math.PI) / 180;
+    performer.palmAdapt = palmSlide;
   });
 }
 
 function buildPalmSliders() {
+  const slide = $<HTMLInputElement>('palm-slide');
+  slide.checked = palmSlide;
+  slide.onchange = () => {
+    palmSlide = slide.checked;
+    applyPalm();
+  };
   const host = $('palm-sliders');
   PALM_KINDS.forEach(({ kind, label }) => {
     const group = document.createElement('div');
@@ -393,6 +403,9 @@ function buildPalmSliders() {
 
 /** Worst pressed-fingertip miss over the last half second, per instrument. */
 const missHold = new Map<Performer, { v: number; t: number }>();
+/** Typical active range of a human wrist, degrees. */
+const WRIST_RANGE = { flex: 80, ext: 70, radial: 20, ulnar: 35 };
+
 function updatePalmMiss() {
   const now = performance.now();
   for (const { kind } of PALM_KINDS) {
@@ -401,15 +414,29 @@ function updatePalmMiss() {
     const players = performers.filter(({ performer }) => performer.spec.kind === kind);
     el.hidden = players.length === 0;
     let worst = 0;
+    let moved = 0;
+    let neck = 0;
+    const wrist: string[] = [];
     for (const { performer } of players) {
-      const m = performer.debug.pressedMiss * 1000;
+      const d = performer.debug;
+      const m = d.pressedMiss * 1000;
       const h = missHold.get(performer);
       const v = !h || m >= h.v || now - h.t > 500 ? { v: m, t: now } : h;
       missHold.set(performer, v);
       worst = Math.max(worst, v.v);
+      moved = Math.max(moved, d.palmShift * 1000);
+      neck = Math.max(neck, d.palmInNeck * 1000);
+      if (d.wristFlex > WRIST_RANGE.flex) wrist.push(`flexed ${Math.round(d.wristFlex)}°`);
+      if (-d.wristFlex > WRIST_RANGE.ext) wrist.push(`extended ${Math.round(-d.wristFlex)}°`);
+      if (d.wristDev > WRIST_RANGE.radial) wrist.push(`bent to the thumb ${Math.round(d.wristDev)}°`);
+      if (-d.wristDev > WRIST_RANGE.ulnar) wrist.push(`bent to the little finger ${Math.round(-d.wristDev)}°`);
     }
     const cls = worst < 2 ? 'ok' : worst < 6 ? 'warn' : 'bad';
-    el.innerHTML = `Fingertip miss <b class="${cls}">${worst.toFixed(1)} mm</b>`;
+    let html = `Fingertip miss <b class="${cls}">${worst.toFixed(1)} mm</b> · hand moved ${moved.toFixed(0)} mm`;
+    // things a real hand could not do, which the solver does not prevent
+    if (neck > 3) html += `<br><b class="bad">Not humanly possible:</b> knuckles ${neck.toFixed(0)} mm inside the neck`;
+    if (wrist.length) html += `<br><b class="bad">Not humanly possible:</b> wrist ${wrist.join(', ')}`;
+    el.innerHTML = html;
   }
 }
 
