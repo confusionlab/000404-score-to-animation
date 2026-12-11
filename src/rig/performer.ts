@@ -221,6 +221,14 @@ const PALM_MAX_SPEED = 0.6;
 /** Look for a different hand placement only when a pressed finger still misses by this much (m). */
 const PALM_RETRY_MISS = 0.002;
 
+export const PALM_AXES = ['wrap', 'tilt', 'roll'] as const;
+export type PalmAxis = (typeof PALM_AXES)[number];
+/** An angle at each end of a range (radians): [1st position, top] or [lowest, highest string]. */
+export interface PalmAxisRange {
+  neck: [number, number];
+  strings: [number, number];
+}
+
 const SIM_STEP = 1 / 240;
 const SIM_WARMUP = 1.5;
 const HOVER_SCALE = [1, 1, 1.15, 1.4];
@@ -257,10 +265,27 @@ export class Performer {
     wristDev: 0,
   };
   /**
-   * Extra rotation of the left palm on top of the posture (radians), for experimenting:
-   * wrap = around the neck, tilt = toward the scroll, roll = about the knuckle line.
+   * How the left palm turns with the hand's position (radians, on top of the posture).
+   * Per axis — wrap = around the neck, tilt = toward the scroll, roll = about the knuckle
+   * line — one range along the neck (1st position → top position) and one across the
+   * strings (lowest → highest string); the two are added.
    */
+  readonly palmRange: Record<PalmAxis, PalmAxisRange> = {
+    wrap: { neck: [0, 0], strings: [0, 0] },
+    tilt: { neck: [0, 0], strings: [0, 0] },
+    roll: { neck: [0, 0], strings: [0, 0] },
+  };
+  /** The palm rotation this frame, resolved from `palmRange` at the hand's position (radians). */
   readonly palmOffset = { wrap: 0, tilt: 0, roll: 0 };
+
+  /** Where the hand is, 0..1: along the neck (1st → top position) and across (lowest → highest string). */
+  handPlace(c: ControlSample) {
+    const top = this.spec.maxBase;
+    return {
+      neck: Math.min(1, Math.max(0, (c.lhBase - 2) / (top - 2))),
+      strings: Math.min(1, Math.max(0, c.lhString / (this.spec.strings.length - 1))),
+    };
+  }
   /**
    * Let the left hand slide (keeping its angle) so pressed fingers reach their notes,
    * the way a player's hand shifts when the wrist angle changes.
@@ -743,6 +768,96 @@ export class Performer {
   }
 
   /** Left hand: a hand frame placed on the neck by position and string, fingers on their notes. */
+  /**
+   * Find the palm ranges that make the left hand most natural across the neck: the wrist
+   * stays near a relaxed, fairly straight angle, the hand frame reaches all four fingers'
+   * notes without sliding far from the posture, and the knuckles stay clear of the neck.
+   * Samples low/middle/high positions on every string with all four fingers down (the full
+   * hand frame) and searches the 12 range ends coordinate by coordinate. Writes `palmRange`.
+   */
+  fitNaturalPalm(): { before: number; after: number } {
+    const spec = this.spec;
+    const savedControls = this.controls;
+    const savedAdapt = this.palmAdapt;
+    this.controls = null;
+    this.palmAdapt = true;
+    const S = this.sample;
+    const bases = [2, Math.round((2 + spec.maxBase) / 2), spec.maxBase];
+    const shape = spec.defaultOffsets;
+    const deg = 180 / Math.PI;
+    // relaxed band (degrees) and the human limits beyond which a wrist cannot go
+    const comfy = { flex: [-5, 30], dev: [-15, 8] };
+    const limit = { flex: [-70, 80], dev: [-35, 20] };
+    const over = (v: number, [lo, hi]: number[]) => (v < lo ? lo - v : v > hi ? v - hi : 0);
+
+    const cost = () => {
+      let total = 0;
+      for (const base of bases) {
+        for (let s = 0; s < spec.strings.length; s++) {
+          S.rest = 0;
+          S.vib = 0;
+          S.lhBase = base;
+          S.lhString = s;
+          for (let f = 0; f < 4; f++) {
+            S.fStop[f] = base + shape[f];
+            S.fString[f] = s;
+            S.fPress[f] = 1;
+          }
+          this.palmPrevT = NaN; // judge each hand shape on its own, without the slide's memory
+          this.update(0);
+          const d = this.debug;
+          const f = d.wristFlex * 1;
+          const v = d.wristDev * 1;
+          total += (over(f, comfy.flex) / 10) ** 2 + (over(v, comfy.dev) / 10) ** 2;
+          total += 10 * ((over(f, limit.flex) / 10) ** 2 + (over(v, limit.dev) / 10) ** 2);
+          total += 0.5 * (d.palmShift * 100) ** 2; // per cm slid
+          total += 2 * (d.pressedMiss * 1000) ** 2; // per mm missed
+          total += (d.palmInNeck * 1000) ** 2;
+          total += 50 * Math.max(0, d.reachLeft - 0.97) ** 2;
+        }
+      }
+      // keep the answer modest: prefer small rotations when they do as well
+      for (const k of PALM_AXES) {
+        const r = this.palmRange[k];
+        for (const x of [...r.neck, ...r.strings]) total += 0.05 * ((x * deg) / 30) ** 2;
+      }
+      return total;
+    };
+
+    const ends: [PalmAxis, 'neck' | 'strings', 0 | 1][] = [];
+    for (const k of PALM_AXES) for (const dim of ['neck', 'strings'] as const) for (const i of [0, 1] as const) ends.push([k, dim, i]);
+    const before = cost();
+    let best = before;
+    const maxAngle = 60 / deg;
+    for (let step = 16 / deg; step >= 1.5 / deg; step /= 2) {
+      for (let sweep = 0; sweep < 3; sweep++) {
+        let improved = false;
+        for (const [k, dim, i] of ends) {
+          const r = this.palmRange[k][dim];
+          for (const dir of [1, -1]) {
+            const old = r[i];
+            const next = Math.max(-maxAngle, Math.min(maxAngle, old + dir * step));
+            if (next === old) continue;
+            r[i] = next;
+            const c = cost();
+            if (c < best - 1e-6) {
+              best = c;
+              improved = true;
+              break;
+            }
+            r[i] = old;
+          }
+        }
+        if (!improved) break;
+      }
+    }
+    this.controls = savedControls;
+    this.palmAdapt = savedAdapt;
+    this.palmPrevT = NaN;
+    this.simT = NaN;
+    return { before, after: best };
+  }
+
   private solveFinger(i: number, targetInHand: THREE.Vector3): number {
     const f = FINGERS[i];
     const b = this.rig.bones;
@@ -970,6 +1085,11 @@ export class Performer {
     const qH = this.qHand.set(-0.5, -0.5, -0.5, 0.5); // X→Zl, Y→Xl, Z→Yl
     qH.premultiply(this.qi);
     const po = this.palmOffset;
+    const at = this.handPlace(c);
+    for (const k of PALM_AXES) {
+      const r = this.palmRange[k];
+      po[k] = lerp(r.neck[0], r.neck[1], at.neck) + lerp(r.strings[0], r.strings[1], at.strings);
+    }
     qH.multiply(this.q1.setFromAxisAngle(this.t1.set(0, 0, 1), -(wrap + po.wrap)));
     qH.multiply(this.q1.setFromAxisAngle(this.t1.set(0, 1, 0), -(p.tilt + po.tilt)));
     qH.multiply(this.q1.setFromAxisAngle(this.t1.set(1, 0, 0), p.roll + po.roll + c.vib * 0.035));

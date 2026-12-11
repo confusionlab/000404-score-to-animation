@@ -74,14 +74,27 @@ fingers wait over the note they play next; players breathe in the beat before an
 
 ### Left palm and reaching the notes
 
-`Left palm` rotates each player's left palm (wrap around the neck, tilt toward the scroll,
-roll about the knuckles, ±60°). With `Hand slides to reach the notes` on, the palm keeps that
-angle but the hand slides along, across and toward the neck until the playing finger reaches
-its note, the way a player's hand moves when the wrist angle changes. The fingers that fall
-short say which way to go; a move is only kept if it reduces the total shortfall, the hand
-keeps last frame's placement unless a finger misses, and the slide never moves faster than
-0.6 m/s. Fingers merely held down behind the playing finger pull only lightly and lift off
-the string if the hand can no longer keep them down, as a player would.
+The left palm turns with the hand's position, separately for the violin and the cello. For
+each axis (wrap around the neck, tilt toward the scroll, roll about the knuckles) there are
+two ranges, each an angle at either end, ±60°: **Neck** from 1st position to the top
+position, and **Strings** from the lowest to the highest string. The palm's angle at any
+moment is the neck range at the hand's position plus the strings range at its string, so it
+follows the hand continuously through shifts and string changes; `now` shows the result.
+
+`fit natural` searches the twelve range ends for the most natural hand: it samples low,
+middle and high positions on every string with all four fingers down and minimises wrist
+strain (a relaxed band of −5…30° flexion and 15° toward the little finger…8° toward the
+thumb, with a steep penalty past human limits), fingertip misses, how far the hand has to
+slide, and knuckles entering the neck. Save to keep the result. Older `settings.json` files
+with one angle per axis load as the same angle at both ends of the neck.
+
+With `Hand slides to reach the notes` on, the palm keeps that angle but the hand slides along,
+across and toward the neck until the playing finger reaches its note, the way a player's hand
+moves when the wrist angle changes. The fingers that fall short say which way to go; a move is
+only kept if it reduces the total shortfall, the hand keeps last frame's placement unless a
+finger misses, and the slide never moves faster than 0.6 m/s. Fingers merely held down behind
+the playing finger pull only lightly and lift off the string if the hand can no longer keep
+them down, as a player would.
 
 The readout under each palm shows the fingertip miss and how far the hand moved, and flags
 what a real hand could not do, which the solver does not prevent: knuckles inside the neck,

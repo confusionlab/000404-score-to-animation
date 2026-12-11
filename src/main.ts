@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { StringSynth } from './audio/synth';
 import { download, exportGLB } from './export';
 import { bakeControls, DEFAULT_PARAMS, POST_ROLL, PRE_ROLL, type AnimParams } from './motion/bake';
+import { specFor } from './perform/instruments';
 import { bowRegion } from './perform/bowing';
 import { buildPlan, describeLeftHand, planToJSON, type PartPlan, type PerformancePlan } from './perform/plan';
 import { Avatar } from './rig/avatar';
@@ -269,15 +270,22 @@ const PALM_KINDS: { kind: PalmKind; label: string }[] = [
   { kind: 'violin', label: 'Violin' },
   { kind: 'cello', label: 'Cello' },
 ];
-/** Palm rotation per instrument, in degrees. */
 /** Palm sliders go well past what a hand can do, on purpose: they are for testing limits. */
 const PALM_LIMIT = 60;
 /** Let the hand slide (keeping its angle) so pressed fingers reach their notes. */
 let palmSlide = true;
-const palmDeg: Record<PalmKind, Record<PalmAxis, number>> = {
-  violin: { wrap: 0, tilt: 0, roll: 0 },
-  cello: { wrap: 0, tilt: 0, roll: 0 },
-};
+/**
+ * How each instrument's left palm turns with the hand's position, in degrees: per axis, an
+ * angle at each end of the neck (1st position → top) and of the strings (lowest → highest).
+ */
+type PalmDims = { neck: [number, number]; strings: [number, number] };
+const zeroRange = (): Record<PalmAxis, PalmDims> => ({
+  wrap: { neck: [0, 0], strings: [0, 0] },
+  tilt: { neck: [0, 0], strings: [0, 0] },
+  roll: { neck: [0, 0], strings: [0, 0] },
+});
+const palmDeg: Record<PalmKind, Record<PalmAxis, PalmDims>> = { violin: zeroRange(), cello: zeroRange() };
+const clampDeg = (v: number) => Math.min(PALM_LIMIT, Math.max(-PALM_LIMIT, Math.round(v)));
 
 // saved values become the starting point (everything above this line is declared by now)
 loadSavedSettings();
@@ -300,10 +308,20 @@ function loadSavedSettings() {
     const v = s.animation?.[sl.key];
     if (typeof v === 'number' && Number.isFinite(v)) params[sl.key] = Math.min(sl.max, Math.max(sl.min, v));
   }
+  const pair = (v: unknown): [number, number] | null =>
+    Array.isArray(v) && v.length === 2 && v.every((x) => typeof x === 'number' && Number.isFinite(x)) ? [clampDeg(v[0]), clampDeg(v[1])] : null;
   for (const { kind } of PALM_KINDS) {
     for (const a of PALM_AXES) {
       const v = (s.palm?.[kind] as Record<string, unknown> | undefined)?.[a.key];
-      if (typeof v === 'number' && Number.isFinite(v)) palmDeg[kind][a.key] = Math.min(PALM_LIMIT, Math.max(-PALM_LIMIT, Math.round(v)));
+      const r = palmDeg[kind][a.key];
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        // older files held one fixed angle: the same at both ends of the neck
+        r.neck = [clampDeg(v), clampDeg(v)];
+      } else if (v && typeof v === 'object') {
+        const o = v as Record<string, unknown>;
+        r.neck = pair(o.neck) ?? r.neck;
+        r.strings = pair(o.strings) ?? r.strings;
+      }
     }
   }
 }
@@ -312,7 +330,7 @@ function currentSettings() {
   return {
     quality,
     animation: Object.fromEntries(SLIDERS.map((sl) => [sl.key, +params[sl.key].toFixed(2)])),
-    palm: { slide: palmSlide, violin: { ...palmDeg.violin }, cello: { ...palmDeg.cello } },
+    palm: { slide: palmSlide, violin: structuredClone(palmDeg.violin), cello: structuredClone(palmDeg.cello) },
   };
 }
 
@@ -349,12 +367,20 @@ function initSaveButton() {
 }
 
 function applyPalm() {
+  const rad = Math.PI / 180;
   performers.forEach(({ performer }) => {
     const deg = palmDeg[performer.spec.kind];
-    for (const a of PALM_AXES) performer.palmOffset[a.key] = (deg[a.key] * Math.PI) / 180;
+    for (const a of PALM_AXES) {
+      const r = performer.palmRange[a.key];
+      r.neck = [deg[a.key].neck[0] * rad, deg[a.key].neck[1] * rad];
+      r.strings = [deg[a.key].strings[0] * rad, deg[a.key].strings[1] * rad];
+    }
     performer.palmAdapt = palmSlide;
   });
 }
+
+/** Re-reads every palm slider from `palmDeg` (after a reset or a fit). */
+const palmRefresh: Record<PalmKind, () => void> = { violin: () => {}, cello: () => {} };
 
 function buildPalmSliders() {
   const slide = $<HTMLInputElement>('palm-slide');
@@ -365,37 +391,89 @@ function buildPalmSliders() {
   };
   const host = $('palm-sliders');
   PALM_KINDS.forEach(({ kind, label }) => {
+    const spec = specFor(kind);
+    const strings = spec.strings;
+    const dims = [
+      { dim: 'neck' as const, label: 'Neck', ends: ['1st', spec.positionNames[spec.maxBase]], hint: 'from 1st position to the top position' },
+      { dim: 'strings' as const, label: 'Strings', ends: [strings[0].name, strings[strings.length - 1].name], hint: `from the ${strings[0].name} string to the ${strings[strings.length - 1].name} string` },
+    ];
     const group = document.createElement('div');
     group.className = 'palm-group';
-    group.innerHTML = `<div class="palm-head"><span>${label}</span><button class="link">reset</button></div>`;
-    const inputs: { input: HTMLInputElement; out: HTMLOutputElement; key: PalmAxis }[] = [];
+    group.innerHTML =
+      `<div class="palm-head"><span>${label}</span><span>` +
+      `<button class="link fit" title="Find the ranges that keep the wrist relaxed and the fingers on their notes everywhere on the neck">fit natural</button> · ` +
+      `<button class="link reset">reset</button></span></div><div class="palm-status"></div>`;
+    const status = group.querySelector<HTMLElement>('.palm-status')!;
+    const refreshers: (() => void)[] = [];
     PALM_AXES.forEach((a) => {
-      const el = document.createElement('label');
-      el.className = 'slider';
-      el.title = `${label}: ${a.hint.toLowerCase()}`;
-      const v0 = palmDeg[kind][a.key];
-      el.innerHTML = `<span>${a.label}</span><output>${v0}°</output><input type="range" min="${-PALM_LIMIT}" max="${PALM_LIMIT}" step="1" value="${v0}">`;
-      const input = el.querySelector('input')!;
-      const out = el.querySelector('output')!;
-      input.oninput = () => {
-        palmDeg[kind][a.key] = Number(input.value);
-        out.textContent = `${palmDeg[kind][a.key]}°`;
-        applyPalm();
-      };
-      inputs.push({ input, out, key: a.key });
-      group.appendChild(el);
+      const box = document.createElement('div');
+      box.className = 'palm-axis';
+      box.title = `${label}: ${a.hint.toLowerCase()}`;
+      box.innerHTML = `<div class="palm-axis-head"><span>${a.label}</span><output class="now" id="palm-now-${kind}-${a.key}"></output></div>`;
+      for (const d of dims) {
+        const row = document.createElement('div');
+        row.className = 'palm-range';
+        row.title = `${label} ${a.label.toLowerCase()} ${d.hint}`;
+        row.innerHTML =
+          `<span class="dim">${d.label}</span>` +
+          `<input type="range" min="${-PALM_LIMIT}" max="${PALM_LIMIT}" step="1" aria-label="${label} ${a.label} at ${d.ends[0]}">` +
+          `<input type="range" min="${-PALM_LIMIT}" max="${PALM_LIMIT}" step="1" aria-label="${label} ${a.label} at ${d.ends[1]}">` +
+          `<output></output>`;
+        const [lo, hi] = Array.from(row.querySelectorAll('input'));
+        const out = row.querySelector('output')!;
+        const show = () => {
+          const v = palmDeg[kind][a.key][d.dim];
+          lo.value = String(v[0]);
+          hi.value = String(v[1]);
+          out.innerHTML = `<small>${d.ends[0]}</small> ${v[0]}° <small>${d.ends[1]}</small> ${v[1]}°`;
+        };
+        [lo, hi].forEach((input, end) => {
+          input.oninput = () => {
+            palmDeg[kind][a.key][d.dim][end] = Number(input.value);
+            show();
+            applyPalm();
+          };
+        });
+        refreshers.push(show);
+        box.appendChild(row);
+      }
+      group.appendChild(box);
     });
     const miss = document.createElement('div');
     miss.className = 'miss';
     miss.id = `palm-miss-${kind}`;
     group.appendChild(miss);
-    group.querySelector('button')!.onclick = () => {
-      inputs.forEach(({ input, out, key }) => {
-        palmDeg[kind][key] = 0;
-        input.value = '0';
-        out.textContent = '0°';
-      });
+    palmRefresh[kind] = () => refreshers.forEach((f) => f());
+    palmRefresh[kind]();
+    group.querySelector<HTMLButtonElement>('.reset')!.onclick = () => {
+      palmDeg[kind] = zeroRange();
+      palmRefresh[kind]();
       applyPalm();
+      status.textContent = '';
+    };
+    const fit = group.querySelector<HTMLButtonElement>('.fit')!;
+    fit.onclick = async () => {
+      const players = performers.filter(({ performer }) => performer.spec.kind === kind);
+      if (!players.length) return;
+      status.textContent = 'Fitting…';
+      status.className = 'palm-status';
+      await new Promise((r) => setTimeout(r, 30)); // let the label paint before the search blocks
+      const performer = players[0].performer;
+      applyPalm();
+      const res = performer.fitNaturalPalm();
+      const deg = 180 / Math.PI;
+      for (const a of PALM_AXES) {
+        const r = performer.palmRange[a.key];
+        palmDeg[kind][a.key] = {
+          neck: [clampDeg(r.neck[0] * deg), clampDeg(r.neck[1] * deg)],
+          strings: [clampDeg(r.strings[0] * deg), clampDeg(r.strings[1] * deg)],
+        };
+      }
+      palmRefresh[kind]();
+      applyPalm();
+      const pct = res.before > 0 ? Math.round(100 * (1 - res.after / res.before)) : 0;
+      status.textContent = `Fitted: ${pct}% less strain than before. Save to keep it.`;
+      status.className = 'palm-status ok';
     };
     host.appendChild(group);
   });
@@ -430,6 +508,13 @@ function updatePalmMiss() {
       if (-d.wristFlex > WRIST_RANGE.ext) wrist.push(`extended ${Math.round(-d.wristFlex)}°`);
       if (d.wristDev > WRIST_RANGE.radial) wrist.push(`bent to the thumb ${Math.round(d.wristDev)}°`);
       if (-d.wristDev > WRIST_RANGE.ulnar) wrist.push(`bent to the little finger ${Math.round(-d.wristDev)}°`);
+    }
+    if (players[0]) {
+      const po = players[0].performer.palmOffset;
+      for (const a of PALM_AXES) {
+        const o = document.getElementById(`palm-now-${kind}-${a.key}`);
+        if (o) o.textContent = `now ${Math.round((po[a.key] * 180) / Math.PI)}°`;
+      }
     }
     const cls = worst < 2 ? 'ok' : worst < 6 ? 'warn' : 'bad';
     let html = `Fingertip miss <b class="${cls}">${worst.toFixed(1)} mm</b> · hand moved ${moved.toFixed(0)} mm`;
